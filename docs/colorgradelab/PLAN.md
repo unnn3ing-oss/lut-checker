@@ -1,6 +1,6 @@
 # ColorGradeLab 開發規劃
 
-版本：草案 4（2026-12-21，已納入獨立審查意見；平台已定案）。依據見 `research/` 三份研究報告。本規劃尚未開始實作，也沒有任何實機驗證。
+版本：草案 5（2026-12-21，加入主流相機 RAW／Log 為第一批）。依據見 `research/` 三份研究報告。產品尚未開始實作；P0 測試程式在 [`../../p0/`](../../p0/README.md)，尚未在 Mac 上跑過。
 
 ## 1. 結論
 
@@ -34,10 +34,12 @@
 | 類別 | 第一個可用版（P2） | 之後 | 暫不支援 |
 |---|---|---|---|
 | 圖片 | JPEG、PNG（8／16-bit）、TIFF、HEIC、AVIF、WebP（含 ICC／P3） | EXR、DPX、gain map HDR | — |
-| RAW 照片 | LibRaw 支援的 ARW、CR2／CR3、NEF、RAF、ORF、RW2、DNG | Nikon HE／HE*（需快照版 LibRaw）、JPEG XL 型 ProRAW（需 Adobe DNG SDK） | — |
+| RAW 照片 | **Canon（CR2／CR3）、Sony（ARW）、Nikon（NEF，含 HE／HE*）、Fujifilm（RAF，含 X-Trans）**；另含 ORF、RW2、DNG | JPEG XL 型 ProRAW（需 Adobe DNG SDK） | — |
 | 影片 | H.264、HEVC（8／10-bit）、ProRes、DNxHR；MP4／MOV／MKV | MXF、AV1、VP9 | — |
 | RAW 影片 | — | BRAW（優先）、R3D、ARRIRAW、ProRes RAW | X-OCN |
-| Log | S-Log3、V-Log、C-Log3、LogC3／LogC4、D-Log、N-Log、F-Log2、Apple Log | C-Log2、Log3G10、F-Log、D-Log2 | D-Log M（沒有公開公式，只能套官方 LUT） |
+| Log | Sony S-Log3；Canon C-Log2／C-Log3；Nikon N-Log；Fujifilm F-Log／F-Log2；Panasonic V-Log；ARRI LogC3／LogC4；RED Log3G10；DJI D-Log／D-Log2；Apple Log；D-Log M（只能套官方 LUT，沒有公開公式） | Blackmagic Film Gen5、GoPro GP-Log、Leica L-Log（尚未研究） | — |
+
+主流相機的支援要靠實檔確認：沒有實機或原廠樣片的機身與格式，停在 B 級。Nikon HE／HE* 需要 LibRaw 202611 快照版（不是正式版），要自行建置與回歸測試。
 
 分級以「容器 × 編碼 × 位元深度 × 取樣 × 平台」為單位。第 10 節第 2 題列出的主力格式一律排進 P2，即使表中列在「之後」（例如 Nikon HE、JPEG XL ProRAW）。
 
@@ -52,7 +54,7 @@ RAW 預覽分兩段：先顯示檔案內嵌 JPEG（標示「相機內嵌預覽�
 | Swift／Metal | 寬 | 最高 | 僅 macOS | 放棄現有網頁程式與 Windows |
 | Tauri | 寬 | 中 | macOS、Windows | 大影格傳輸是瓶頸 |
 
-**定案：Electron，先出 macOS 版。** 為了之後支援 Windows，從一開始遵守：
+**定案：Electron，先出 macOS 版。** 最低基準規格為 Apple M1／16 GB。M1 對部分 4:2:2 格式可能只能軟解，無風扇機型長時間播放可能降頻；兩者都要在 P0 實測。為了之後支援 Windows，從一開始遵守：
 
 - 色彩核心、調色文件、介面不依賴 macOS 專屬 API；平台差異只放在解碼與打包層。
 - 解碼以 LibRaw、FFmpeg 為共同路徑；系統解碼（VideoToolbox 等）是可替換的加速層。
@@ -222,7 +224,7 @@ AI 客戶端 ── MCP（stdio）──► 轉接程式 ── 本機 IPC＋權
 - 第 8 節標 P1 的項目全部通過。
 
 **P2**
-- 第 10 節第 2 題列出的格式達 A 級（或有你的書面豁免）。
+- Canon、Sony、Nikon、Fujifilm 的 RAW（含 HE／HE*、X-Trans、CR3）與 §3.1 第一批 Log 有實檔或原廠樣片的部分達 A 級（或有你的書面豁免）；D-Log M 以官方 LUT 輸出比對驗收。
 - 其餘 P2 格式有實檔測試結果與分級。
 
 **P3**
@@ -266,12 +268,13 @@ AI 客戶端 ── MCP（stdio）──► 轉接程式 ── 本機 IPC＋權
 ## 10. 需要你決定
 
 1. **用途**：自用，還是公開散佈或收費？影響授權工作量。
-2. **第一批實拍格式**：實際會用哪些機身、編碼、Log？決定 P0 測試素材與 P2 順序。
+2. **樣片**：第一批範圍已定（主流 Canon、Sony、Nikon、Fujifilm RAW 與各家 Log）。待確認你手上有哪些機身的實檔，缺的要另找原廠樣片。
 3. **程式放哪裡**：建議另開 ColorGradeLab 倉庫；本倉庫保留 LUT 檢查台。
 4. **舊調色檔**：是否真的有 `ColorLab.Grade` v1 的檔案需要讀入？沒有的話新格式直接定義，不做遷移。
 
 ## 11. 未查證
 
-- 沒有在任何瀏覽器、Electron 或硬體上實測。
+- 沒有在 Mac 或任何實體 GPU 上實測。P0 測試程式只在 Linux 軟體 GPU 跑過（ACES 2.0 路線 A 可轉成 WGSL 且與 OCIO CPU 一致，尚不足以定案）。
+- P0 工具鏈需要 FFmpeg 7 以上（6.1.1 解不開自己編的 H.264 10-bit 4:2:2）。
 - 部分依據只讀到搜尋摘要；各報告內有逐項標記。
 - Resolve 內部運算順序、Adobe DNG 色彩章節、MP4／HEIF 色彩標記規則、librtprocess 授權。

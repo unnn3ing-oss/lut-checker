@@ -1,0 +1,119 @@
+# ColorGradeLab P0 技術驗證
+
+這是一次性的測試程式，不是產品。通過條件見 [`../docs/colorgradelab/PLAN.md`](../docs/colorgradelab/PLAN.md) §7.1。
+
+目標機器：macOS、Apple Silicon（基準規格 M1／16 GB）。
+
+## 在 Mac 上執行
+
+需要 [Homebrew](https://brew.sh)。以下指令都從倉庫根目錄開始。
+
+安裝工具（FFmpeg 需 7 以上；6.x 解不開自己編的 10-bit 4:2:2）：
+
+```bash
+brew install node ffmpeg libraw
+```
+
+安裝 Electron：
+
+```bash
+cd p0/app && npm install
+```
+
+產生測試影片（寫到 `p0/media/`）：
+
+```bash
+npm run patterns
+```
+
+自動測試（讀回、硬解／軟解比對、ACES 2.0、播放掉幀），結果寫到 `p0/results/report.json`：
+
+```bash
+npm test
+```
+
+顯示 sRGB／P3 色塊：
+
+```bash
+npm run patches
+```
+
+「數位測色計」有兩種模式，頁面上的表格列出兩種模式各應讀到的值：
+
+- **以 sRGB 顯示**：上方 CSS 色塊與 sRGB 畫布應讀到表格「以 sRGB 顯示」欄的值。sRGB 畫布的第 5、6 塊（P3 色塊，以 sRGB 繪製）應與表格第 1、2 列相同。
+- **以 Display P3 顯示**：右側 P3 畫布應讀到表格「以 Display P3 顯示」欄的值；超出 sRGB 色域的值被截到 0–255。
+
+畫布上的 8 塊由左到右依表格列序排列。量測前關閉夜覽、原彩顯示（True Tone）與自動調整亮度。
+
+量實拍影片（回到 `p0/` 再跑；路徑換成你的檔案或資料夾）：
+
+```bash
+cd .. && node scripts/probe-video.js ~/Movies/p0-samples
+```
+
+量實拍 RAW：
+
+```bash
+node scripts/probe-raw.js ~/Pictures/p0-samples
+```
+
+量測注意事項：
+
+- 量測時把 MacBook 接上電源，並保持視窗可見（播放期間文件不是 visible 會判為失敗）。
+- 硬解路徑在 M1 上可能不支援某些編碼（例如 4:2:2 的部分組合）。不支援的路徑會列為 `UNSUPPORTED`，不計入失敗。播放的片段判定只計 ipc 路徑（產品使用的路徑）：只要有一條 ipc 路徑通過，片段即通過；direct 路徑只供參考，不影響判定。
+- 影片判定：解碼速度需 ≥ 1.5 倍影格率（只量前 10 秒，不含色彩處理與顯示）。
+- RAW 判定：PASS 只代表「可開啟＋速度」，黑位、線性、色彩未驗證。速度門檻只適用於 44 MP 以上的檔案；較小的檔案只記錄時間。
+- 結果 JSON 會寫在 `p0/results/`，見下方「樣片」一節的隱私提醒。
+
+## 要人工看的項目
+
+| 項目 | 做法 |
+|---|---|
+| 色彩是否被二次轉換 | `npm run patches` 後用「數位測色計」取色，和頁面上的表格比對（不是比對色塊上的標示文字） |
+| 螢幕 10-bit 呈現 | 看漸層有沒有色階斷裂。程式讀回只能證明 GPU 內部，證明不了面板 |
+| 長時間播放 | MacBook Air 沒有風扇。跑 `npm test -- --seconds=600`（先用 `npm run patterns -- 600` 產生長片段），看掉幀是否在後段變多 |
+
+## 樣片
+
+- 實拍檔只放本機。**不要提交進這個公開倉庫**（檔案內可能有機身序號與 GPS）。
+- 結果 JSON 會含**原始檔名**（可能含客戶名稱）、**執行日期**，以及 **GPU、顯示器（P3／HDR、色深）與機器（CPU、記憶體、系統版本）**細節。機型、尺寸、位準、編碼與時間也在內。提交前請逐一檢查，必要時先刪除。
+- 需要的樣片：Canon（CR3、CR2）、Sony（ARW 各壓縮模式）、Nikon（NEF，含 HE／HE*）、Fujifilm（RAF 無壓縮／壓縮）；影片為各家 Log 的原始檔。
+
+## 已知限制
+
+- Homebrew 的 LibRaw 正式版**開不了 Nikon HE／HE\***，這些檔案目前會 FAIL。需要改用 202611 快照版自行建置，建置腳本尚未準備。LibRaw 202611 這個需求來自調研，**尚未由我們驗證**。
+- 較新的機身也可能需要快照版。
+- 影片量測取前 10 秒的解碼速度，不含色彩處理與顯示。
+- `npm run patterns -- 600` 產生的 600 秒片段約需 20 GB 可用磁碟空間。
+- RAW 量測只用合成 DNG 跑過，沒有用任何實拍 RAW 驗證。
+- 尚未準備：打包後在乾淨機器安裝、色卡 ΔE00（需要拍 ColorChecker）、原生共享紋理路徑。
+
+## 目前在雲端環境確認過的事
+
+Linux、軟體 GPU，**不代表 Mac 結果**：
+
+- ACES 2.0 由 OCIO 轉成 WGSL 後，和 OCIO CPU 結果一致（10-bit 碼值差：一般取樣最大 0.13、壓力取樣最大 1.47）。
+- 10-bit 讀回四種測試片段誤差小於 0.5 碼值。
+- 播放掉幀測試的程式能跑；數值沒有意義。
+
+## 授權（P0 使用）
+
+| 元件 | 授權 | 備註 |
+|---|---|---|
+| Electron | MIT | 內含 Chromium 的多種授權 |
+| FFmpeg | LGPL 2.1+ 或 GPL | Homebrew 版是 GPL，**只能用於測試**；產品需自建 LGPL 版 |
+| LibRaw | LGPL 2.1 或 CDDL | |
+| OpenColorIO | BSD-3-Clause | 只用來產生著色器 |
+| ACES 2.0 轉換 | Apache-2.0 | 著色器檔頭附聲明 |
+| naga、glslang | 開源 | 只在產生著色器時使用 |
+| HEVC、ProRes | 專利／商標授權另計 | 公開散佈前需法律確認 |
+
+授權欄是整理用清單，未逐一核對原始授權文件。
+
+## 重新產生 ACES 2.0 著色器
+
+`aces2/shader.wgsl` 與 `samples.json` 已提交，Mac 上不需要重做。要重做時需 Python（`opencolorio`、`numpy`）、`glslangValidator`、`naga`：
+
+```bash
+python3 p0/aces2/build.py
+```
