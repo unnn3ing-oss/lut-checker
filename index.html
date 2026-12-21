@@ -123,8 +123,23 @@ function example(){
  for(let b=0;b<65;b++)for(let g=0;g<65;g++)for(let r=0;r<65;r++)a.push([r*r/4096,g/64,Math.sqrt(b/64)].join(' '))
  return a.join('\n')
 }
-onmessage=async({data:file})=>{
+async function preview({file,image}){
+ if(file&&file.size>33554432)throw Error('超過 32 MiB')
+ let {data,...info}=parse(file?await file.text():example())
+ if(info.bad)throw Error('此 LUT 輸出超出 0–1，已停止預覽')
+ if(!image||!image.buffer||image.buffer.byteLength!==image.width*image.height*4)throw Error('照片資料不完整')
+ const rgba=new Uint8ClampedArray(image.buffer),graded=applyImage(data,info.n,rgba)
+ const msg={op:'preview',n:info.n,graded:graded.buffer},transfer=[graded.buffer]
+ if(info.n===65){
+  const g33=applyImage(shrink(data).dest,33,rgba)
+  msg.graded33=g33.buffer;msg.diff=diffStats(graded,g33);transfer.push(g33.buffer)
+ }
+ postMessage(msg,transfer)
+}
+onmessage=async({data:m})=>{
  try{
+  if(m.op==='preview')return await preview(m)
+  let file=m.file
   if(file&&file.size>33554432)throw Error('超過 32 MiB')
   let {data,...info}=parse(file?await file.text():example())
   postMessage({info,...(info.n===65&&!info.bad?convert(data):{})})
@@ -167,7 +182,7 @@ function run(file){
  timer=setTimeout(()=>{
   if(worker===job){clearJob();show('處理超過 90 秒，已停止。請重新選檔或試跑內建曲線。')}
  },90000)
- job.postMessage(file)
+ job.postMessage({op:'check',file})
  }catch(e){
   clearJob()
   show('無法啟動背景運算。請下載 HTML 並用桌面瀏覽器開啟。'+e.message)

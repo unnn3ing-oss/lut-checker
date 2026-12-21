@@ -79,3 +79,29 @@ for(let i=0;i<a.length;i++)a[i]=(Math.floor(i/3/65**(i%3))%65)/64
 assert(convert(a).stats.peak<1e-14)
 a[3]=1
 assert(convert(a).stats.peak>.98)
+// worker protocol (core's onmessage, with postMessage mocked)
+;(async()=>{
+ const msgs=[]
+ globalThis.postMessage=m=>msgs.push(m)
+ const run=async d=>{msgs.length=0;await globalThis.onmessage({data:d});assert.equal(msgs.length,1);return msgs[0]}
+ const demo=parse(example()).data
+ const img=rampImage(64*48)
+ const frame=()=>({width:64,height:48,buffer:img.buffer.slice(0)})
+ let r=await run({op:'check',file:null})
+ assert.equal(r.info.n,65);assert.equal(typeof r.cube,'string');assert.equal(r.stats.count,537793)
+ r=await run({op:'preview',file:null,image:frame()})
+ assert.equal(r.op,'preview');assert.equal(r.n,65)
+ assert.deepEqual(new Uint8ClampedArray(r.graded),applyImage(demo,65,img))
+ assert.deepEqual(new Uint8ClampedArray(r.graded33),applyImage(shrink(demo).dest,33,img))
+ assert.deepEqual(r.diff,diffStats(new Uint8ClampedArray(r.graded),new Uint8ClampedArray(r.graded33)))
+ assert.equal(r.diff.pixels,3072)
+ const cube33=shrink(demo).cube
+ r=await run({op:'preview',file:new File([cube33],'x.cube'),image:frame()})
+ assert.equal(r.n,33);assert.equal(r.graded.byteLength,64*48*4)
+ assert.equal(r.graded33,undefined);assert.equal(r.diff,undefined)
+ r=await run({op:'preview',file:new File([example().replace('0 0 0','-1 0 0')],'bad.cube'),image:frame()})
+ assert.equal(r.error,'此 LUT 輸出超出 0–1，已停止預覽')
+ r=await run({op:'preview',file:null,image:{width:64,height:48,buffer:new ArrayBuffer(100)}})
+ assert.equal(r.error,'照片資料不完整')
+ console.log('worker protocol ok')
+})().catch(e=>{console.error(e);process.exit(1)})
