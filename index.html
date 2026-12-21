@@ -210,10 +210,10 @@ el('stop').onclick=()=>{
 function resetPreview(){
  pvToken++;clearTimeout(pvTimer);pvWorker?.terminate();pvWorker=null
  if(pvUrl){URL.revokeObjectURL(pvUrl);pvUrl=null}
- el('view').hidden=true;el('pvmsg').textContent='';el('pvstat').textContent=''
+ el('view').hidden=true;el('stop').hidden=true;el('pvmsg').textContent='';el('pvstat').textContent=''
 }
 function closePreview(){resetPreview();el('pv').hidden=true;el('domain').checked=false;el('pickphoto').disabled=true}
-function applyWipe(){for(const id of ['cv-lut','cv-33'])el(id).style.clipPath='inset(0 0 0 '+el('wipe').value+'%)'}
+function applyWipe(){const v=el('wipe').value;for(const id of ['cv-lut','cv-33'])el(id).style.clipPath='inset(0 0 0 '+v+'%)';el('cv-orig').style.clipPath='inset(0 '+(100-v)+'% 0 0)'}
 el('wipe').oninput=applyWipe
 function showWhich(){const v=document.querySelector('input[name=which]:checked').value;el('cv-lut').hidden=v!=='lut';el('cv-33').hidden=v!=='33'}
 document.querySelectorAll('input[name=which]').forEach(r=>r.onchange=showWhich)
@@ -265,5 +265,15 @@ async function loadPhoto(file){
  }catch(e){resetPreview();el('stop').hidden=true;el('pvmsg').textContent='無法啟動背景運算。'+e.message}
 }
 window.ondragover=e=>e.preventDefault()
-window.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length===1)run(e.dataTransfer.files[0]);else{clearJob();el('status').textContent='一次請拖入一個檔案'}}
+window.ondrop=e=>{
+ e.preventDefault()
+ const fs=e.dataTransfer.files
+ if(fs.length!==1){clearJob();el('status').textContent='一次請拖入一個檔案';return}
+ if(/^image\//.test(fs[0].type)){
+  if(!el('pv').hidden)loadPhoto(fs[0])
+  else if(!worker)el('status').textContent='請先載入並檢查 LUT，再選取照片'
+  return
+ }
+ run(fs[0])
+}
 </script></html>

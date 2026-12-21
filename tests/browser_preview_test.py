@@ -1,7 +1,7 @@
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from PIL import Image
-import tempfile, time, re
+import tempfile, time, re, base64, io
 from launch import launch
 
 HTML = (Path(__file__).resolve().parent.parent / 'index.html').read_text()
@@ -22,6 +22,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     big = tmp / 'big.jpg'; Image.new('RGB', (4000, 3000), (120, 80, 40)).save(big, quality=60)
     alpha = tmp / 'alpha.png'; Image.new('RGBA', (32, 32), (200, 100, 50, 0)).save(alpha)
     fake = tmp / 'fake.jpg'; fake.write_text('not an image')
+    semi = tmp / 'semi.png'; Image.new('RGBA', (64, 48), (200, 100, 50, 128)).save(semi)
     badlut = tmp / 'bad.cube'; badlut.write_text('LUT_3D_SIZE 65\n-1 0 0\n' + '0 0 0\n' * (65**3 - 1))
 
     ramp = tmp / 'ramp.png'
@@ -95,6 +96,43 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     page.set_input_files('#photo', fake)
     expect(page.locator('#pvmsg')).to_contain_text('無法讀取照片', timeout=20000)
     expect(page.locator('#view')).to_be_hidden()
+
+    # review fix: aborting a running preview must not leave a Cancel button that wipes LUT results
+    DELAY = "()=>{window.__W=window.Worker;window.Worker=class extends window.__W{set onmessage(f){super.onmessage=e=>setTimeout(()=>f(e),1500)}}}"
+    demo_ready()
+    page.evaluate(DELAY)
+    page.check('#domain'); page.set_input_files('#photo', solid)
+    expect(page.locator('#stop')).to_be_visible()
+    page.uncheck('#domain')
+    expect(page.locator('#stop')).to_be_hidden()
+    assert page.locator('#links a').count() == 2
+    page.check('#domain'); page.set_input_files('#photo', solid)
+    expect(page.locator('#stop')).to_be_visible()
+    page.set_input_files('#photo', fake)
+    expect(page.locator('#pvmsg')).to_contain_text('無法讀取照片', timeout=20000)
+    expect(page.locator('#stop')).to_be_hidden()
+    assert page.locator('#links a').count() == 2
+    page.evaluate("()=>{window.Worker=window.__W}")
+    print('abort ok')
+
+    # review fix: semi-transparent PNG must show only the graded layer right of the divider
+    page.set_input_files('#photo', semi)
+    expect(page.locator('#view')).to_be_visible(timeout=20000)
+    shot = Image.open(io.BytesIO(page.locator('#stage').screenshot())).convert('RGB')
+    got = shot.getpixel((shot.width * 3 // 4, shot.height // 2))
+    want = tuple(round(c * 128 / 255 + b * (1 - 128 / 255)) for c, b in zip((157, 100, 113), (26, 34, 38)))
+    assert all(abs(g - w) <= 4 for g, w in zip(got, want)), (got, want)
+    print('semi-transparent ok', got)
+
+    # review fix: dropping a photo keeps LUT results and loads the photo
+    demo_ready(); page.check('#domain')
+    buf = io.BytesIO(); Image.new('RGB', (64, 48), (200, 100, 50)).save(buf, 'PNG')
+    dt = page.evaluate_handle("b64=>{const d=new DataTransfer();const a=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));d.items.add(new File([a],'drop.png',{type:'image/png'}));return d}", base64.b64encode(buf.getvalue()).decode())
+    page.dispatch_event('body', 'drop', {'dataTransfer': dt})
+    expect(page.locator('#view')).to_be_visible(timeout=20000)
+    assert page.locator('#links a').count() == 2
+    expect(status).to_contain_text('537793')
+    print('drop ok')
 
     # stale result must not resurrect after a new LUT is run
     page.set_input_files('#photo', big)
