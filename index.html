@@ -59,14 +59,22 @@ function parse(text){
  if(seen.has('LUT_3D_INPUT_RANGE')&&(seen.has('DOMAIN_MIN')||seen.has('DOMAIN_MAX')))fail('請勿重複指定輸入域')
  return {n,data,count,min,max,bad,first}
 }
-function sample(d,n,r,g,b){
- const p=[r,g,b].map(v=>v*(n-1)), base=p.map(v=>Math.min(n-2,Math.floor(v)))
- const f=p.map((v,i)=>v-base[i]),step=[3,3*n,3*n*n]
- let [i,j,k]=[0,1,2].sort((a,b)=>f[b]-f[a])
- let a=3*(base[0]+n*(base[1]+n*base[2])),h=a+step[i],l=h+step[j],m=l+step[k]
- return [0,1,2].map(c=>d[a+c]*(1-f[i])+d[h+c]*(f[i]-f[j])+d[l+c]*(f[j]-f[k])+d[m+c]*f[k])
+const F=new Float64Array(3)
+function sampleInto(d,n,r,g,b,out){
+ const m=n-1,n3=3*n,p0=r*m,p1=g*m,p2=b*m
+ const b0=Math.min(n-2,Math.floor(p0)),b1=Math.min(n-2,Math.floor(p1)),b2=Math.min(n-2,Math.floor(p2))
+ F[0]=p0-b0;F[1]=p1-b1;F[2]=p2-b2
+ let i=0,j=1,k=2,t
+ if(F[j]>F[i]){t=i;i=j;j=t}
+ if(F[k]>F[j]){t=j;j=k;k=t}
+ if(F[j]>F[i]){t=i;i=j;j=t}
+ const a=3*(b0+n*(b1+n*b2)),h=a+(i===0?3:i===1?n3:n3*n),l=h+(j===0?3:j===1?n3:n3*n),q=l+(k===0?3:k===1?n3:n3*n)
+ const fi=F[i],fj=F[j],fk=F[k]
+ for(let c=0;c<3;c++)out[c]=d[a+c]*(1-fi)+d[h+c]*(fi-fj)+d[l+c]*(fj-fk)+d[q+c]*fk
+ return out
 }
-function convert(src){
+function sample(d,n,r,g,b){return Array.from(sampleInto(d,n,r,g,b,new Float64Array(3)))}
+function shrink(src){
  let out=['LUT_3D_SIZE 33'],ref=[]
  for(let b=0;b<65;b+=2)for(let g=0;g<65;g+=2)for(let r=0;r<65;r+=2){
   let i=3*(r+65*(g+65*b)),row=Array.from(src.slice(i,i+3))
@@ -75,10 +83,14 @@ function convert(src){
  let cube=out.join('\n')+'\n',dest=parse(cube).data,roundtrip=0
  dest.forEach((v,i)=>roundtrip=Math.max(roundtrip,Math.abs(v-ref[i])))
  if(roundtrip>5.01e-10)throw Error('回讀失敗，停止輸出')
- let errors=new Float64Array(65**3+64**3+1024),count=0,sum=0,peak=-1,worst
+ return {cube,dest,roundtrip}
+}
+function convert(src){
+ let {cube,dest,roundtrip}=shrink(src)
+ let errors=new Float64Array(65**3+64**3+1024),count=0,sum=0,peak=-1,worst,A=new Float64Array(3),D=new Float64Array(3)
  function check(r,g,b){
-  let a=sample(src,65,r,g,b),d=sample(dest,33,r,g,b)
-  let e=Math.max(...a.map((v,c)=>Math.abs(v-d[c])))
+  sampleInto(src,65,r,g,b,A);sampleInto(dest,33,r,g,b,D)
+  let e=Math.max(Math.abs(A[0]-D[0]),Math.abs(A[1]-D[1]),Math.abs(A[2]-D[2]))
   if(e>peak){peak=e;worst=[r,g,b]}
   errors[count++]=e;sum+=e
  }
