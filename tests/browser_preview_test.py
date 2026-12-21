@@ -1,7 +1,7 @@
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from PIL import Image
-import tempfile, time
+import tempfile, time, re
 from launch import launch
 
 HTML = (Path(__file__).resolve().parent.parent / 'index.html').read_text()
@@ -23,6 +23,14 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     alpha = tmp / 'alpha.png'; Image.new('RGBA', (32, 32), (200, 100, 50, 0)).save(alpha)
     fake = tmp / 'fake.jpg'; fake.write_text('not an image')
     badlut = tmp / 'bad.cube'; badlut.write_text('LUT_3D_SIZE 65\n-1 0 0\n' + '0 0 0\n' * (65**3 - 1))
+
+    ramp = tmp / 'ramp.png'
+    r = Image.new('RGB', (256, 16)); r.putdata([(0, 0, x) for y in range(16) for x in range(256)]); r.save(ramp)
+    def identity(n, name):
+        f = tmp / name
+        lines = [f'LUT_3D_SIZE {n}'] + [f'{r/(n-1)} {g/(n-1)} {b/(n-1)}' for b in range(n) for g in range(n) for r in range(n)]
+        f.write_text('\n'.join(lines) + '\n'); return f
+    id65, id33 = identity(65, 'id65.cube'), identity(33, 'id33.cube')
 
     browser = launch(p)
     page = browser.new_page()
@@ -100,6 +108,41 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     expect(status).to_contain_text('超域', timeout=20000)
     expect(page.locator('#pv')).to_be_hidden()
     print('out-of-range ok')
+
+    # 65 <-> 33 comparison on a blue ramp (demo curve is sqrt on blue)
+    def load_ramp():
+        page.check('#domain')
+        page.set_input_files('#photo', ramp)
+        expect(page.locator('#view')).to_be_visible(timeout=20000)
+    demo_ready(); load_ramp()
+    expect(page.locator('input[name=which]')).to_have_count(2)
+    expect(page.locator('#cmp')).to_be_visible()
+    stat = page.inner_text('#pvstat')
+    m = re.search(r'65 點 vs 33 點（本張預覽）：最大差 (\d+) 碼值\s+P99 (\d+)\s+差 ≥1 碼值的像素 ([\d.]+)%', stat)
+    assert m and int(m.group(1)) >= 1 and float(m.group(3)) > 0, stat
+    got65 = px(page, 'cv-lut', 1, 0)
+    assert abs(got65[2] - 8) <= 1 and got65[:2] == [0, 0], got65
+    page.check('input[name=which][value="33"]')
+    expect(page.locator('#cv-33')).to_be_visible(); expect(page.locator('#cv-lut')).to_be_hidden()
+    got33 = px(page, 'cv-33', 1, 0)
+    assert abs(got33[2] - 6) <= 1 and got33[:2] == [0, 0], got33
+    page.check('input[name=which][value="lut"]')
+    expect(page.locator('#cv-lut')).to_be_visible(); expect(page.locator('#cv-33')).to_be_hidden()
+    print('compare ok', stat)
+
+    page.set_input_files('#file', id65)
+    expect(status).to_contain_text('537793', timeout=30000)
+    load_ramp()
+    stat = page.inner_text('#pvstat')
+    assert '最大差 0 碼值' in stat and '差 ≥1 碼值的像素 0.0%' in stat, stat
+    print('identity 65 ok')
+
+    page.set_input_files('#file', id33)
+    expect(status).to_contain_text('33 點', timeout=20000)
+    load_ramp()
+    expect(page.locator('#cmp')).to_be_hidden(); expect(page.locator('#cv-33')).to_be_hidden()
+    assert page.inner_text('#pvstat').strip() == ''
+    print('33-point ok')
 
     assert not bad_requests, bad_requests
     assert not console_errors, console_errors
