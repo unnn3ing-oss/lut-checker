@@ -99,6 +99,25 @@ function convert(src){
  errors.sort()
  return {cube,stats:{roundtrip,count,mean:sum/count,p99:errors[Math.ceil(count*.99)-1],peak,worst}}
 }
+function applyImage(lut,n,rgba){
+ const out=new Uint8ClampedArray(rgba.length),o=new Float64Array(3)
+ for(let i=0;i<rgba.length;i+=4){
+  sampleInto(lut,n,rgba[i]/255,rgba[i+1]/255,rgba[i+2]/255,o)
+  out[i]=o[0]*255;out[i+1]=o[1]*255;out[i+2]=o[2]*255;out[i+3]=rgba[i+3]
+ }
+ return out
+}
+function diffStats(a,b){
+ const hist=new Float64Array(256),pixels=a.length/4
+ let max=0,ge1=0
+ for(let i=0;i<a.length;i+=4){
+  const d=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]))
+  hist[d]++;if(d>max)max=d;if(d>=1)ge1++
+ }
+ const need=Math.ceil(pixels*.99);let acc=0,p99=0
+ for(let d=0;d<256;d++){acc+=hist[d];if(acc>=need){p99=d;break}}
+ return {pixels,max,p99,ge1:ge1/pixels}
+}
 function example(){
  let a=['LUT_3D_SIZE 65']
  for(let b=0;b<65;b++)for(let g=0;g<65;g++)for(let r=0;r<65;r++)a.push([r*r/4096,g/64,Math.sqrt(b/64)].join(' '))

@@ -1,7 +1,7 @@
 const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
 const html=fs.readFileSync(path.join(__dirname,'..','index.html'),'utf8')
 new Function(html.split('<script>')[1].split('</script>')[0])
-const {parse,convert,example,sample,sampleInto,shrink}=new Function(html.split('type="text/plain">')[1].split('</script>')[0]+';return {parse,convert,example,sample,sampleInto,shrink}')()
+const {parse,convert,example,sample,sampleInto,shrink,applyImage,diffStats}=new Function(html.split('type="text/plain">')[1].split('</script>')[0]+';return {parse,convert,example,sample,sampleInto,shrink,applyImage,diffStats}')()
 // frozen copy of the pre-refactor allocating sampler: independent reference for sampleInto
 function referenceSample(d,n,r,g,b){
  const p=[r,g,b].map(v=>v*(n-1)), base=p.map(v=>Math.min(n-2,Math.floor(v)))
@@ -9,6 +9,34 @@ function referenceSample(d,n,r,g,b){
  let [i,j,k]=[0,1,2].sort((a,b)=>f[b]-f[a])
  let a=3*(base[0]+n*(base[1]+n*base[2])),h=a+step[i],l=h+step[j],m=l+step[k]
  return [0,1,2].map(c=>d[a+c]*(1-f[i])+d[h+c]*(f[i]-f[j])+d[l+c]*(f[j]-f[k])+d[m+c]*f[k])
+}
+function identityLut(n){
+ const d=new Float64Array(3*n**3)
+ for(let b=0;b<n;b++)for(let g=0;g<n;g++)for(let r=0;r<n;r++){const i=3*(r+n*(g+n*b));d[i]=r/(n-1);d[i+1]=g/(n-1);d[i+2]=b/(n-1)}
+ return d
+}
+function rampImage(count){
+ const px=new Uint8ClampedArray(count*4)
+ for(let i=0;i<count;i++)px.set([i%256,(i*7)%256,(i*13)%256,(i*5)%256],i*4)
+ return px
+}
+function checkApplyImage(){
+ const img=rampImage(4096),copy=img.slice()
+ for(const n of [17,33,65])assert.deepEqual(applyImage(identityLut(n),n,img),img,'identity '+n)
+ assert.deepEqual(img,copy,'input must not be modified')
+ const swap=new Float64Array(3*17**3)
+ for(let b=0;b<17;b++)for(let g=0;g<17;g++)for(let r=0;r<17;r++){const i=3*(r+17*(g+17*b));swap.set([g/16,b/16,r/16],i)}
+ assert.deepEqual(Array.from(applyImage(swap,17,new Uint8ClampedArray([10,20,30,255,0,0,0,77,255,128,0,0]))),[20,30,10,255,0,0,0,77,128,0,255,0])
+ const half=new Float64Array(3*17**3).fill(0.5)
+ assert.deepEqual(Array.from(applyImage(half,17,new Uint8ClampedArray([1,2,3,0]))),[128,128,128,0],'alpha 0 kept, rgb still processed')
+}
+function checkDiffStats(){
+ const mk=()=>new Uint8ClampedArray(400)
+ assert.deepEqual(diffStats(mk(),mk()),{pixels:100,max:0,p99:0,ge1:0})
+ let b=mk();b[4*5+1]=3;b[4*5+3]=200
+ assert.deepEqual(diffStats(mk(),b),{pixels:100,max:3,p99:0,ge1:0.01})
+ b[4*9+2]=3
+ assert.deepEqual(diffStats(mk(),b),{pixels:100,max:3,p99:3,ge1:0.02})
 }
 function checkSampleInto(d,n){
  const out=new Float64Array(3),pts=[]
@@ -29,6 +57,7 @@ let b=parse(cube).data
 assert(Math.abs(stats.peak-(1/8-Math.sqrt(1/32)/2))<1e-9)
 assert.deepEqual(sample(b,33,1,.5,0),[1,.5,0])
 checkSampleInto(a,65);checkSampleInto(b,33)
+checkApplyImage();checkDiffStats()
 assert.equal(shrink(a).cube,cube)
 assert.equal(typeof shrink(a).roundtrip,'number')
 let dir=process.argv[2]
@@ -44,6 +73,7 @@ for(let [n,data] of [[65,a],[33,b]]){
  rows.push([...p,...sample(data,n,...p)])
  }
  fs.writeFileSync(dir+'/'+n+'.json',JSON.stringify(rows))
+ {const px=rampImage(2000);for(let i=0;i<px.length;i+=4)px[i+1]=(i*31+7)%256;fs.writeFileSync(dir+'/img'+n+'.json',JSON.stringify({in:Array.from(px),out:Array.from(applyImage(data,n,px))}))}
 }
 for(let i=0;i<a.length;i++)a[i]=(Math.floor(i/3/65**(i%3))%65)/64
 assert(convert(a).stats.peak<1e-14)
