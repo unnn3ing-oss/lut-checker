@@ -9,6 +9,7 @@ h1{font-size:clamp(28px,5vw,44px);margin:36px 0 0}p,small{color:#aebdbc}
 section{padding:24px;background:#1a2226;border:1px solid #3c494c;border-radius:16px;margin:26px 0;background-image:linear-gradient(90deg,#e6897f,#ffda91,#83dbb8,#84b9fb,#c7a4ff);background-size:100% 4px;background-repeat:no-repeat}
 button,a{display:inline-block;font:inherit;font-weight:600;color:#102923;background:#9ee8c9;border:0;padding:10px 18px;border-radius:9px;margin:5px 6px 5px 0;text-decoration:none;cursor:pointer}
 .alt{background:#303c42;color:#d8e4e9}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85;color:#e1e9e9;font-size:15px} [hidden]{display:none} b{color:#ffcf89}
+#stage{position:relative;max-width:100%;margin:12px 0}#stage canvas{display:block;width:100%;height:auto;border-radius:8px}#cv-lut{position:absolute;inset:0}#wipe{width:100%}label{display:block;margin:8px 0}
 </style>
 <main><header><span>RGB / LUT 檢查台</span><span>離線試用版 0.1.1</span></header>
 <h1>把 65 點 LUT 轉成 33 點</h1>
@@ -18,6 +19,14 @@ button,a{display:inline-block;font:inherit;font-weight:600;color:#102923;backgro
 <input hidden type="file" id="file" accept=".cube">
 <button id="pick">選取檔案</button><button class="alt" id="demo">試跑內建曲線</button><button class="alt" hidden id="stop">取消</button>
 <pre aria-live="polite" id="status">等待檔案</pre><div id="links"></div></section>
+<section id="pv" hidden><h2>照片預覽</h2>
+<p>僅限 sRGB 的 JPEG／PNG 照片，長邊縮至 2048 px，在本機處理。</p>
+<label><input type="checkbox" id="domain"> 我確認此 LUT 的輸入為 sRGB／Rec.709 顯示域（非 Log）</label>
+<input hidden type="file" id="photo" accept="image/jpeg,image/png"><button id="pickphoto" disabled>選取照片</button>
+<pre aria-live="polite" id="pvmsg"></pre>
+<div id="view" hidden><div id="stage"><canvas id="cv-orig"></canvas><canvas id="cv-lut"></canvas></div>
+<input type="range" id="wipe" min="0" max="100" value="50" aria-label="原圖與套色分界（左原圖、右套色）">
+<small>預覽非成片：已轉為 sRGB 顯示，未驗證內嵌色域描述檔、γ 假設與其他軟體的插值差異。</small></div></section>
 <b>請保留原檔</b>
 <p>縮格不會改變 Log、色域或位準。誤差按每個測試點的 RGB 三通道最大絕對差計算，數值越小越接近。最大差可乘 1023 粗估 10-bit 全幅碼值差。</p>
 <small>未評估感知色差、Resolve 或相機相容性。輸出前請確認 LUT 的使用條件，並用相同節點與四面體插值比較實拍畫面。內建曲線只供測試。</small></main>
@@ -148,7 +157,7 @@ onmessage=async({data:m})=>{
 </script>
 <script>
 const el=id=>document.getElementById(id)
-let worker,timer,urls=[]
+let worker,timer,urls=[],lutSource,pvWorker,pvTimer,pvUrl,pvToken=0
 function clearJob(){
  clearTimeout(timer);worker?.terminate();worker=null;el('stop').hidden=true
  el('links').replaceChildren();urls.forEach(u=>URL.revokeObjectURL(u));urls=[]
@@ -159,7 +168,7 @@ function save(label,name,text){
  urls.push(a.href);el('links').append(a)
 }
 function run(file){
- clearJob()
+ clearJob();closePreview();lutSource=undefined
  let name=file?file.name:'Demo.cube',base=name.replace(/\.cube$/i,'')
  const show=s=>el('status').textContent=name+'\n'+s
  if(!/\.cube$/i.test(name))return show('請選取 .cube')
@@ -172,6 +181,7 @@ function run(file){
   if(worker!==job)return
   clearJob()
   if(error)return show(error)
+  if(!info.bad){lutSource=file;el('pv').hidden=false}
   let msg=info.n+' 點 · '+info.count+' 筆 · 輸出範圍 '+info.min+' 至 '+info.max
   if(!cube)return show(msg+'\n'+(info.bad?'超域 '+info.bad+' 筆，首見第 '+info.first+' 行。已停止輸出。':'結構檢查完成，此格數不轉換。'))
   show(msg+'\n33 點回讀完成 · '+stats.count+' 個比較樣點\n平均 '+stats.mean.toPrecision(4)+'　P99 '+stats.p99.toPrecision(4)+'\n最大 '+stats.peak.toPrecision(4)+'　約 '+(1023*stats.peak).toFixed(2)+' 個 10-bit 碼值\n最差輸入 '+stats.worst.join(' / ')+'\n僅數值比較，感知色差未驗證。')
@@ -191,7 +201,57 @@ function run(file){
 el('pick').onclick=()=>el('file').click()
 el('file').onchange=e=>{if(e.target.files.length)run(e.target.files[0]);e.target.value=''}
 el('demo').onclick=()=>run(null)
-el('stop').onclick=()=>{clearJob();el('status').textContent='已取消'}
+el('stop').onclick=()=>{
+ if(pvWorker){resetPreview();el('pvmsg').textContent='已取消';el('stop').hidden=true}
+ else{clearJob();el('status').textContent='已取消'}
+}
+function resetPreview(){
+ pvToken++;clearTimeout(pvTimer);pvWorker?.terminate();pvWorker=null
+ if(pvUrl){URL.revokeObjectURL(pvUrl);pvUrl=null}
+ el('view').hidden=true;el('pvmsg').textContent=''
+}
+function closePreview(){resetPreview();el('pv').hidden=true;el('domain').checked=false;el('pickphoto').disabled=true}
+function applyWipe(){el('cv-lut').style.clipPath='inset(0 0 0 '+el('wipe').value+'%)'}
+el('wipe').oninput=applyWipe
+el('domain').onchange=e=>{el('pickphoto').disabled=!e.target.checked;if(!e.target.checked)resetPreview()}
+el('pickphoto').onclick=()=>el('photo').click()
+el('photo').onchange=e=>{let f=e.target.files[0];e.target.value='';if(f)loadPhoto(f)}
+async function loadPhoto(file){
+ resetPreview()
+ const token=pvToken,msg=t=>{if(token===pvToken)el('pvmsg').textContent=t}
+ if(!el('domain').checked)return msg('請先確認 LUT 的輸入域')
+ if(!['image/jpeg','image/png'].includes(file.type))return msg('請選取 JPEG 或 PNG 照片')
+ if(file.size>52428800)return msg('照片超過 50 MiB')
+ msg('正在讀取照片…')
+ let bmp
+ try{bmp=await createImageBitmap(file,{imageOrientation:'from-image',colorSpaceConversion:'default'})}
+ catch(e){return msg('無法讀取照片，請改用 JPEG 或 PNG')}
+ if(token!==pvToken){bmp.close();return}
+ if(bmp.width*bmp.height>1e8){bmp.close();return msg('照片超過 100 MP')}
+ const k=Math.min(1,2048/Math.max(bmp.width,bmp.height)),w=Math.max(1,Math.round(bmp.width*k)),h=Math.max(1,Math.round(bmp.height*k))
+ const orig=el('cv-orig');orig.width=w;orig.height=h
+ const ctx=orig.getContext('2d',{willReadFrequently:true});ctx.imageSmoothingQuality='high'
+ ctx.drawImage(bmp,0,0,w,h);bmp.close()
+ const image=ctx.getImageData(0,0,w,h)
+ msg('正在套用 LUT…');el('stop').hidden=false
+ try{
+  pvUrl=URL.createObjectURL(new Blob([el('core').textContent],{type:'text/javascript'}))
+  const job=pvWorker=new Worker(pvUrl)
+  const fail=t=>{if(pvWorker===job){resetPreview();el('stop').hidden=true;el('pvmsg').textContent=t}}
+  job.onerror=job.onmessageerror=()=>fail('無法執行，請改用新版桌面瀏覽器')
+  job.onmessage=({data})=>{
+   if(pvWorker!==job)return
+   if(data.error)return fail(data.error)
+   const lut=el('cv-lut');lut.width=w;lut.height=h
+   lut.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data.graded),w,h),0,0)
+   applyWipe();clearTimeout(pvTimer);el('stop').hidden=true
+   el('pvmsg').textContent=w+'×'+h+' · '+data.n+' 點 LUT'
+   el('view').hidden=false
+  }
+  pvTimer=setTimeout(()=>fail('處理超過 90 秒，已停止。'),90000)
+  job.postMessage({op:'preview',file:lutSource,image:{width:w,height:h,buffer:image.data.buffer}},[image.data.buffer])
+ }catch(e){resetPreview();el('stop').hidden=true;el('pvmsg').textContent='無法啟動背景運算。'+e.message}
+}
 window.ondragover=e=>e.preventDefault()
 window.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length===1)run(e.dataTransfer.files[0]);else{clearJob();el('status').textContent='一次請拖入一個檔案'}}
 </script></html>
