@@ -59,6 +59,9 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
     for g, w in zip(got, [157, 100, 113, 255]):
         assert abs(g - w) <= 1, got
     print('colour ok', got)
+    body = page.inner_text('body')
+    assert '預覽非成片：已轉為 sRGB 顯示，未驗證內嵌色域描述檔、γ 假設與其他軟體的插值差異。' in body
+    assert '肉眼無差' not in body
 
     # wipe slider drives clip-path
     page.fill('#wipe', '30')

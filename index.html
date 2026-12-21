@@ -11,9 +11,10 @@ button,a{display:inline-block;font:inherit;font-weight:600;color:#102923;backgro
 .alt{background:#303c42;color:#d8e4e9}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85;color:#e1e9e9;font-size:15px} [hidden]{display:none} b{color:#ffcf89}
 #stage{position:relative;max-width:100%;margin:12px 0}#stage canvas{display:block;width:100%;height:auto;border-radius:8px}#cv-lut,#cv-33{position:absolute;inset:0}#stage canvas[hidden]{display:none}#wipe{width:100%}label{display:block;margin:8px 0}
 </style>
-<main><header><span>RGB / LUT 檢查台</span><span>離線試用版 0.1.1</span></header>
+<main><header><span>RGB / LUT 檢查台</span><span>離線試用版 0.2.0</span></header>
 <h1>把 65 點 LUT 轉成 33 點</h1>
 <p>先檢查結構，再比對縮格前後的 RGB 數值。全程只在這台裝置上處理。</p>
+<p>檢查通過後可選用照片預覽：僅限 sRGB 的 JPEG／PNG 與顯示域 LUT，預覽不等於成片。</p>
 <section id="drop"><h2>選擇或拖入 .cube</h2>
 <p>支援 17、33、65 點單一 3D 表，最大 32 MiB。僅 65 點可轉換。</p>
 <input hidden type="file" id="file" accept=".cube">
@@ -187,7 +188,7 @@ function run(file){
   if(!cube)return show(msg+'\n'+(info.bad?'超域 '+info.bad+' 筆，首見第 '+info.first+' 行。已停止輸出。':'結構檢查完成，此格數不轉換。'))
   show(msg+'\n33 點回讀完成 · '+stats.count+' 個比較樣點\n平均 '+stats.mean.toPrecision(4)+'　P99 '+stats.p99.toPrecision(4)+'\n最大 '+stats.peak.toPrecision(4)+'　約 '+(1023*stats.peak).toFixed(2)+' 個 10-bit 碼值\n最差輸入 '+stats.worst.join(' / ')+'\n僅數值比較，感知色差未驗證。')
   save('下載 33 點 LUT',base+'_33.cube',cube)
-  save('下載報告',base+'_report.json',JSON.stringify({version:'0.1.1',info,outputSize:33,method:'tetrahedral, max abs RGB, 65^3 nodes + 64^3 centers + 1024 grays',deltaE:'未評估',stats},null,2))
+  save('下載報告',base+'_report.json',JSON.stringify({version:'0.2.0',info,outputSize:33,method:'tetrahedral, max abs RGB, 65^3 nodes + 64^3 centers + 1024 grays',deltaE:'未評估',stats},null,2))
  }
  job.onmessageerror=job.onerror
  timer=setTimeout(()=>{

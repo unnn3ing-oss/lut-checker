@@ -19,7 +19,10 @@ with sync_playwright() as p,tempfile.TemporaryDirectory() as tmp:
             result=dest
             assert len(dest.read_text().splitlines())==33**3+1
         else:
-            assert json.loads(dest.read_text())['stats']['count']==537793
+            report=json.loads(dest.read_text())
+            assert report['stats']['count']==537793
+            assert report['version']=='0.2.0',report['version']
+            assert '0.2.0' in page.inner_text('header')
     page.set_input_files('#file',result)
     expect(status).to_contain_text('33 點 · 35937')
     expect(page.locator('#links a')).to_have_count(0)
