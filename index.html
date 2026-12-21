@@ -9,15 +9,26 @@ h1{font-size:clamp(28px,5vw,44px);margin:36px 0 0}p,small{color:#aebdbc}
 section{padding:24px;background:#1a2226;border:1px solid #3c494c;border-radius:16px;margin:26px 0;background-image:linear-gradient(90deg,#e6897f,#ffda91,#83dbb8,#84b9fb,#c7a4ff);background-size:100% 4px;background-repeat:no-repeat}
 button,a{display:inline-block;font:inherit;font-weight:600;color:#102923;background:#9ee8c9;border:0;padding:10px 18px;border-radius:9px;margin:5px 6px 5px 0;text-decoration:none;cursor:pointer}
 .alt{background:#303c42;color:#d8e4e9}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85;color:#e1e9e9;font-size:15px} [hidden]{display:none} b{color:#ffcf89}
+#stage{position:relative;max-width:100%;margin:12px 0}#stage canvas{display:block;width:100%;height:auto;border-radius:8px}#cv-lut,#cv-33{position:absolute;inset:0}#stage canvas[hidden]{display:none}#wipe{width:100%}label{display:block;margin:8px 0}
 </style>
-<main><header><span>RGB / LUT 檢查台</span><span>離線試用版 0.1.1</span></header>
+<main><header><span>RGB / LUT 檢查台</span><span>離線試用版 0.2.0</span></header>
 <h1>把 65 點 LUT 轉成 33 點</h1>
 <p>先檢查結構，再比對縮格前後的 RGB 數值。全程只在這台裝置上處理。</p>
+<p>檢查通過後可選用照片預覽：僅限 sRGB 的 JPEG／PNG 與顯示域 LUT，預覽不等於成片。</p>
 <section id="drop"><h2>選擇或拖入 .cube</h2>
 <p>支援 17、33、65 點單一 3D 表，最大 32 MiB。僅 65 點可轉換。</p>
 <input hidden type="file" id="file" accept=".cube">
 <button id="pick">選取檔案</button><button class="alt" id="demo">試跑內建曲線</button><button class="alt" hidden id="stop">取消</button>
 <pre aria-live="polite" id="status">等待檔案</pre><div id="links"></div></section>
+<section id="pv" hidden><h2>照片預覽</h2>
+<p>僅限 sRGB 的 JPEG／PNG 照片，長邊縮至 2048 px，在本機處理。</p>
+<label><input type="checkbox" id="domain"> 我確認此 LUT 的輸入為 sRGB／Rec.709 顯示域（非 Log）</label>
+<input hidden type="file" id="photo" accept="image/jpeg,image/png"><button id="pickphoto" disabled>選取照片</button>
+<pre aria-live="polite" id="pvmsg"></pre>
+<div id="view" hidden><div id="stage"><canvas id="cv-orig"></canvas><canvas id="cv-lut"></canvas><canvas id="cv-33" hidden></canvas></div>
+<input type="range" id="wipe" min="0" max="100" value="50" aria-label="原圖與套色分界（左原圖、右套色）">
+<div id="cmp" hidden><label><input type="radio" name="which" value="lut" checked> 65 點原表</label><label><input type="radio" name="which" value="33"> 33 點縮格</label><pre id="pvstat"></pre></div>
+<small>預覽非成片：已轉為 sRGB 顯示，未驗證內嵌色域描述檔、γ 假設與其他軟體的插值差異。</small></div></section>
 <b>請保留原檔</b>
 <p>縮格不會改變 Log、色域或位準。誤差按每個測試點的 RGB 三通道最大絕對差計算，數值越小越接近。最大差可乘 1023 粗估 10-bit 全幅碼值差。</p>
 <small>未評估感知色差、Resolve 或相機相容性。輸出前請確認 LUT 的使用條件，並用相同節點與四面體插值比較實拍畫面。內建曲線只供測試。</small></main>
@@ -59,14 +70,22 @@ function parse(text){
  if(seen.has('LUT_3D_INPUT_RANGE')&&(seen.has('DOMAIN_MIN')||seen.has('DOMAIN_MAX')))fail('請勿重複指定輸入域')
  return {n,data,count,min,max,bad,first}
 }
-function sample(d,n,r,g,b){
- const p=[r,g,b].map(v=>v*(n-1)), base=p.map(v=>Math.min(n-2,Math.floor(v)))
- const f=p.map((v,i)=>v-base[i]),step=[3,3*n,3*n*n]
- let [i,j,k]=[0,1,2].sort((a,b)=>f[b]-f[a])
- let a=3*(base[0]+n*(base[1]+n*base[2])),h=a+step[i],l=h+step[j],m=l+step[k]
- return [0,1,2].map(c=>d[a+c]*(1-f[i])+d[h+c]*(f[i]-f[j])+d[l+c]*(f[j]-f[k])+d[m+c]*f[k])
+const F=new Float64Array(3)
+function sampleInto(d,n,r,g,b,out){
+ const m=n-1,n3=3*n,p0=r*m,p1=g*m,p2=b*m
+ const b0=Math.min(n-2,Math.floor(p0)),b1=Math.min(n-2,Math.floor(p1)),b2=Math.min(n-2,Math.floor(p2))
+ F[0]=p0-b0;F[1]=p1-b1;F[2]=p2-b2
+ let i=0,j=1,k=2,t
+ if(F[j]>F[i]){t=i;i=j;j=t}
+ if(F[k]>F[j]){t=j;j=k;k=t}
+ if(F[j]>F[i]){t=i;i=j;j=t}
+ const a=3*(b0+n*(b1+n*b2)),h=a+(i===0?3:i===1?n3:n3*n),l=h+(j===0?3:j===1?n3:n3*n),q=l+(k===0?3:k===1?n3:n3*n)
+ const fi=F[i],fj=F[j],fk=F[k]
+ for(let c=0;c<3;c++)out[c]=d[a+c]*(1-fi)+d[h+c]*(fi-fj)+d[l+c]*(fj-fk)+d[q+c]*fk
+ return out
 }
-function convert(src){
+function sample(d,n,r,g,b){return Array.from(sampleInto(d,n,r,g,b,new Float64Array(3)))}
+function shrink(src){
  let out=['LUT_3D_SIZE 33'],ref=[]
  for(let b=0;b<65;b+=2)for(let g=0;g<65;g+=2)for(let r=0;r<65;r+=2){
   let i=3*(r+65*(g+65*b)),row=Array.from(src.slice(i,i+3))
@@ -75,10 +94,14 @@ function convert(src){
  let cube=out.join('\n')+'\n',dest=parse(cube).data,roundtrip=0
  dest.forEach((v,i)=>roundtrip=Math.max(roundtrip,Math.abs(v-ref[i])))
  if(roundtrip>5.01e-10)throw Error('回讀失敗，停止輸出')
- let errors=new Float64Array(65**3+64**3+1024),count=0,sum=0,peak=-1,worst
+ return {cube,dest,roundtrip}
+}
+function convert(src){
+ let {cube,dest,roundtrip}=shrink(src)
+ let errors=new Float64Array(65**3+64**3+1024),count=0,sum=0,peak=-1,worst,A=new Float64Array(3),D=new Float64Array(3)
  function check(r,g,b){
-  let a=sample(src,65,r,g,b),d=sample(dest,33,r,g,b)
-  let e=Math.max(...a.map((v,c)=>Math.abs(v-d[c])))
+  sampleInto(src,65,r,g,b,A);sampleInto(dest,33,r,g,b,D)
+  let e=Math.max(Math.abs(A[0]-D[0]),Math.abs(A[1]-D[1]),Math.abs(A[2]-D[2]))
   if(e>peak){peak=e;worst=[r,g,b]}
   errors[count++]=e;sum+=e
  }
@@ -87,13 +110,47 @@ function convert(src){
  errors.sort()
  return {cube,stats:{roundtrip,count,mean:sum/count,p99:errors[Math.ceil(count*.99)-1],peak,worst}}
 }
+function applyImage(lut,n,rgba){
+ const out=new Uint8ClampedArray(rgba.length),o=new Float64Array(3)
+ for(let i=0;i<rgba.length;i+=4){
+  sampleInto(lut,n,rgba[i]/255,rgba[i+1]/255,rgba[i+2]/255,o)
+  out[i]=o[0]*255;out[i+1]=o[1]*255;out[i+2]=o[2]*255;out[i+3]=rgba[i+3]
+ }
+ return out
+}
+function diffStats(a,b){
+ const hist=new Float64Array(256),pixels=a.length/4
+ let max=0,ge1=0
+ for(let i=0;i<a.length;i+=4){
+  const d=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]))
+  hist[d]++;if(d>max)max=d;if(d>=1)ge1++
+ }
+ const need=Math.ceil(pixels*.99);let acc=0,p99=0
+ for(let d=0;d<256;d++){acc+=hist[d];if(acc>=need){p99=d;break}}
+ return {pixels,max,p99,ge1:ge1/pixels}
+}
 function example(){
  let a=['LUT_3D_SIZE 65']
  for(let b=0;b<65;b++)for(let g=0;g<65;g++)for(let r=0;r<65;r++)a.push([r*r/4096,g/64,Math.sqrt(b/64)].join(' '))
  return a.join('\n')
 }
-onmessage=async({data:file})=>{
+async function preview({file,image}){
+ if(file&&file.size>33554432)throw Error('超過 32 MiB')
+ let {data,...info}=parse(file?await file.text():example())
+ if(info.bad)throw Error('此 LUT 輸出超出 0–1，已停止預覽')
+ if(!image||!image.buffer||image.buffer.byteLength!==image.width*image.height*4)throw Error('照片資料不完整')
+ const rgba=new Uint8ClampedArray(image.buffer),graded=applyImage(data,info.n,rgba)
+ const msg={op:'preview',n:info.n,graded:graded.buffer},transfer=[graded.buffer]
+ if(info.n===65){
+  const g33=applyImage(shrink(data).dest,33,rgba)
+  msg.graded33=g33.buffer;msg.diff=diffStats(graded,g33);transfer.push(g33.buffer)
+ }
+ postMessage(msg,transfer)
+}
+onmessage=async({data:m})=>{
  try{
+  if(m.op==='preview')return await preview(m)
+  let file=m.file
   if(file&&file.size>33554432)throw Error('超過 32 MiB')
   let {data,...info}=parse(file?await file.text():example())
   postMessage({info,...(info.n===65&&!info.bad?convert(data):{})})
@@ -102,7 +159,7 @@ onmessage=async({data:file})=>{
 </script>
 <script>
 const el=id=>document.getElementById(id)
-let worker,timer,urls=[]
+let worker,timer,urls=[],lutSource,pvWorker,pvTimer,pvUrl,pvToken=0
 function clearJob(){
  clearTimeout(timer);worker?.terminate();worker=null;el('stop').hidden=true
  el('links').replaceChildren();urls.forEach(u=>URL.revokeObjectURL(u));urls=[]
@@ -113,7 +170,7 @@ function save(label,name,text){
  urls.push(a.href);el('links').append(a)
 }
 function run(file){
- clearJob()
+ clearJob();closePreview();lutSource=undefined
  let name=file?file.name:'Demo.cube',base=name.replace(/\.cube$/i,'')
  const show=s=>el('status').textContent=name+'\n'+s
  if(!/\.cube$/i.test(name))return show('請選取 .cube')
@@ -126,17 +183,18 @@ function run(file){
   if(worker!==job)return
   clearJob()
   if(error)return show(error)
+  if(!info.bad){lutSource=file;el('pv').hidden=false}
   let msg=info.n+' 點 · '+info.count+' 筆 · 輸出範圍 '+info.min+' 至 '+info.max
   if(!cube)return show(msg+'\n'+(info.bad?'超域 '+info.bad+' 筆，首見第 '+info.first+' 行。已停止輸出。':'結構檢查完成，此格數不轉換。'))
   show(msg+'\n33 點回讀完成 · '+stats.count+' 個比較樣點\n平均 '+stats.mean.toPrecision(4)+'　P99 '+stats.p99.toPrecision(4)+'\n最大 '+stats.peak.toPrecision(4)+'　約 '+(1023*stats.peak).toFixed(2)+' 個 10-bit 碼值\n最差輸入 '+stats.worst.join(' / ')+'\n僅數值比較，感知色差未驗證。')
   save('下載 33 點 LUT',base+'_33.cube',cube)
-  save('下載報告',base+'_report.json',JSON.stringify({version:'0.1.1',info,outputSize:33,method:'tetrahedral, max abs RGB, 65^3 nodes + 64^3 centers + 1024 grays',deltaE:'未評估',stats},null,2))
+  save('下載報告',base+'_report.json',JSON.stringify({version:'0.2.0',info,outputSize:33,method:'tetrahedral, max abs RGB, 65^3 nodes + 64^3 centers + 1024 grays',deltaE:'未評估',stats},null,2))
  }
  job.onmessageerror=job.onerror
  timer=setTimeout(()=>{
   if(worker===job){clearJob();show('處理超過 90 秒，已停止。請重新選檔或試跑內建曲線。')}
  },90000)
- job.postMessage(file)
+ job.postMessage({op:'check',file})
  }catch(e){
   clearJob()
   show('無法啟動背景運算。請下載 HTML 並用桌面瀏覽器開啟。'+e.message)
@@ -145,7 +203,77 @@ function run(file){
 el('pick').onclick=()=>el('file').click()
 el('file').onchange=e=>{if(e.target.files.length)run(e.target.files[0]);e.target.value=''}
 el('demo').onclick=()=>run(null)
-el('stop').onclick=()=>{clearJob();el('status').textContent='已取消'}
+el('stop').onclick=()=>{
+ if(pvWorker){resetPreview();el('pvmsg').textContent='已取消';el('stop').hidden=true}
+ else{clearJob();el('status').textContent='已取消'}
+}
+function resetPreview(){
+ pvToken++;clearTimeout(pvTimer);pvWorker?.terminate();pvWorker=null
+ if(pvUrl){URL.revokeObjectURL(pvUrl);pvUrl=null}
+ el('view').hidden=true;el('stop').hidden=true;el('pvmsg').textContent='';el('pvstat').textContent=''
+}
+function closePreview(){resetPreview();el('pv').hidden=true;el('domain').checked=false;el('pickphoto').disabled=true}
+function applyWipe(){const v=el('wipe').value;for(const id of ['cv-lut','cv-33'])el(id).style.clipPath='inset(0 0 0 '+v+'%)';el('cv-orig').style.clipPath='inset(0 '+(100-v)+'% 0 0)'}
+el('wipe').oninput=applyWipe
+function showWhich(){const v=document.querySelector('input[name=which]:checked').value;el('cv-lut').hidden=v!=='lut';el('cv-33').hidden=v!=='33'}
+document.querySelectorAll('input[name=which]').forEach(r=>r.onchange=showWhich)
+el('domain').onchange=e=>{el('pickphoto').disabled=!e.target.checked;if(!e.target.checked)resetPreview()}
+el('pickphoto').onclick=()=>el('photo').click()
+el('photo').onchange=e=>{let f=e.target.files[0];e.target.value='';if(f)loadPhoto(f)}
+async function loadPhoto(file){
+ resetPreview()
+ const token=pvToken,msg=t=>{if(token===pvToken)el('pvmsg').textContent=t}
+ if(!el('domain').checked)return msg('請先確認 LUT 的輸入域')
+ if(!['image/jpeg','image/png'].includes(file.type))return msg('請選取 JPEG 或 PNG 照片')
+ if(file.size>52428800)return msg('照片超過 50 MiB')
+ msg('正在讀取照片…')
+ let bmp
+ try{bmp=await createImageBitmap(file,{imageOrientation:'from-image',colorSpaceConversion:'default'})}
+ catch(e){return msg('無法讀取照片，請改用 JPEG 或 PNG')}
+ if(token!==pvToken){bmp.close();return}
+ if(bmp.width*bmp.height>1e8){bmp.close();return msg('照片超過 100 MP')}
+ const k=Math.min(1,2048/Math.max(bmp.width,bmp.height)),w=Math.max(1,Math.round(bmp.width*k)),h=Math.max(1,Math.round(bmp.height*k))
+ const orig=el('cv-orig');orig.width=w;orig.height=h
+ const ctx=orig.getContext('2d',{willReadFrequently:true});ctx.imageSmoothingQuality='high'
+ ctx.drawImage(bmp,0,0,w,h);bmp.close()
+ const image=ctx.getImageData(0,0,w,h)
+ msg('正在套用 LUT…');el('stop').hidden=false
+ try{
+  pvUrl=URL.createObjectURL(new Blob([el('core').textContent],{type:'text/javascript'}))
+  const job=pvWorker=new Worker(pvUrl)
+  const fail=t=>{if(pvWorker===job){resetPreview();el('stop').hidden=true;el('pvmsg').textContent=t}}
+  job.onerror=job.onmessageerror=()=>fail('無法執行，請改用新版桌面瀏覽器')
+  job.onmessage=({data})=>{
+   if(pvWorker!==job)return
+   if(data.error)return fail(data.error)
+   const lut=el('cv-lut');lut.width=w;lut.height=h
+   lut.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data.graded),w,h),0,0)
+   const c33=data.graded33&&data.diff
+   if(c33){
+    const c=el('cv-33');c.width=w;c.height=h
+    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data.graded33),w,h),0,0)
+    const d=data.diff
+    el('pvstat').textContent='65 點 vs 33 點（本張預覽）：最大差 '+d.max+' 碼值　P99 '+d.p99+'　差 ≥1 碼值的像素 '+(d.ge1*100).toFixed(1)+'%'
+   }else el('pvstat').textContent=''
+   document.querySelector('input[name=which][value=lut]').checked=true;el('cmp').hidden=!c33;showWhich()
+   applyWipe();clearTimeout(pvTimer);el('stop').hidden=true
+   el('pvmsg').textContent=w+'×'+h+' · '+data.n+' 點 LUT'
+   el('view').hidden=false
+  }
+  pvTimer=setTimeout(()=>fail('處理超過 90 秒，已停止。'),90000)
+  job.postMessage({op:'preview',file:lutSource,image:{width:w,height:h,buffer:image.data.buffer}},[image.data.buffer])
+ }catch(e){resetPreview();el('stop').hidden=true;el('pvmsg').textContent='無法啟動背景運算。'+e.message}
+}
 window.ondragover=e=>e.preventDefault()
-window.ondrop=e=>{e.preventDefault();if(e.dataTransfer.files.length===1)run(e.dataTransfer.files[0]);else{clearJob();el('status').textContent='一次請拖入一個檔案'}}
+window.ondrop=e=>{
+ e.preventDefault()
+ const fs=e.dataTransfer.files
+ if(fs.length!==1){clearJob();el('status').textContent='一次請拖入一個檔案';return}
+ if(/^image\//.test(fs[0].type)){
+  if(!el('pv').hidden)loadPhoto(fs[0])
+  else if(!worker)el('status').textContent='請先載入並檢查 LUT，再選取照片'
+  return
+ }
+ run(fs[0])
+}
 </script></html>
