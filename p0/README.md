@@ -4,6 +4,27 @@
 
 目標機器：macOS、Apple Silicon（基準規格 M1／16 GB）。
 
+## 建置 LibRaw 快照版（Nikon HE／HE\*）
+
+Homebrew 的 LibRaw 正式版開不了 Nikon HE／HE\*。要測這類檔案，需要 LibRaw 開發快照版（0.23 Snapshot202611，commit `2dba47617082c23ac149d4840457c468f0f5e632`，沒有正式標籤）。
+
+先安裝建置工具（腳本不會替你安裝；缺少時會印出要執行的指令）：
+
+```bash
+brew install autoconf automake libtool pkg-config libomp jpeg-turbo little-cms2
+```
+
+從倉庫根目錄建置（倉庫路徑不能含空白）：
+
+```bash
+bash p0/scripts/build-libraw.sh
+```
+
+- 產物放在 `p0/vendor/libraw/bin`。`probe-raw.js` 會自動優先使用這裡的工具，並在 `results/raw.json` 記錄 commit 與版本（不記絕對路徑）。找不到快照版時才會改用 PATH 上的 LibRaw。
+- 還原：刪除 `p0/vendor/` 即可。`vendor/` 已列入 `.gitignore`。
+- 這是**開發快照，不是正式版**，只用於測試，不作為產品的依賴。
+- 授權：LibRaw 採 LGPL 2.1 或 CDDL，文件裝在 `p0/vendor/libraw/share/doc/libraw/`。
+
 ## 在 Mac 上執行
 
 需要 [Homebrew](https://brew.sh)。以下指令都從倉庫根目錄開始。
@@ -81,7 +102,8 @@ node scripts/probe-raw.js ~/Pictures/p0-samples
 
 ## 已知限制
 
-- Homebrew 的 LibRaw 正式版**開不了 Nikon HE／HE\***，這些檔案目前會 FAIL。需要改用 202611 快照版自行建置，建置腳本尚未準備。LibRaw 202611 這個需求來自調研，**尚未由我們驗證**。
+- Homebrew 的 LibRaw 正式版**開不了 Nikon HE／HE\***，使用 PATH 上的 LibRaw 時這些檔案會 FAIL。快照版（見「建置 LibRaw 快照版」）的更新記錄列出 Z6 III、Z8、Z9、Zf 支援 HE／HE\*，但**我們還沒有用任何實拍 HE 檔測過**，不能宣稱已支援。
+- `build-libraw.sh` 目前只在 Linux 上跑過；macOS（Apple clang + libomp、jpeg-turbo、keg-only 路徑）尚未實測。
 - 較新的機身也可能需要快照版。
 - 影片量測取前 10 秒的解碼速度，不含色彩處理與顯示。
 - `npm run patterns -- 600` 產生的 600 秒片段約需 20 GB 可用磁碟空間。

@@ -7,7 +7,25 @@ const fs = require('fs'), path = require('path'), os = require('os')
 const { run, measure, files, save } = require('./common')
 const inputs = process.argv.slice(2)
 if (!inputs.length) { console.error('用法：node probe-raw.js <RAW 檔或資料夾>…'); process.exit(1) }
-if (run('raw-identify', []).error) { console.error('找不到 LibRaw 工具：brew install libraw'); process.exit(1) }
+// 有 p0/vendor/libraw/bin（build-libraw.sh 建置的快照版）就優先用它，否則用 PATH 上的 LibRaw
+const VENDOR = path.join(__dirname, '..', 'vendor', 'libraw')
+const TOOLS = ['raw-identify', 'dcraw_emu', 'simple_dcraw']
+const pinned = TOOLS.every(t => fs.existsSync(path.join(VENDOR, 'bin', t)))
+if (!pinned && TOOLS.some(t => fs.existsSync(path.join(VENDOR, 'bin', t)))) {
+  console.error('p0/vendor/libraw/bin 不完整，請重新執行 scripts/build-libraw.sh'); process.exit(1)
+}
+const tool = t => pinned ? path.join(VENDOR, 'bin', t) : t
+if (!pinned && run('raw-identify', []).error) { console.error('找不到 LibRaw 工具：請執行 scripts/build-libraw.sh，或 brew install libraw'); process.exit(1) }
+const commitFile = path.join(VENDOR, 'libraw-commit.txt')
+const libraw = {
+  source: pinned ? 'pinned' : 'path',
+  commit: pinned && fs.existsSync(commitFile) ? fs.readFileSync(commitFile, 'utf8').trim() : null,
+  version: (() => { const r = run(tool('simple_dcraw'), []); return (/LibRaw (\S+)/.exec(`${r.stdout || ''}${r.stderr || ''}`) || [])[1] || null })(),
+}
+console.log(pinned
+  ? `LibRaw：使用 p0/vendor/libraw 快照版（commit ${(libraw.commit || '未知').slice(0, 8)}，${libraw.version}）`
+  : `LibRaw：使用 PATH 上的 LibRaw（${libraw.version}）`)
+if (!pinned) console.log('注意：PATH 上的 LibRaw 可能是 Homebrew 正式版；正式版開不了 Nikon HE／HE*（見 README）。要測 HE 請先執行 scripts/build-libraw.sh。')
 const COVERAGE = '可開啟＋速度'
 const NOT_VERIFIED = ['黑位', '線性', '色彩']
 const PERF_MP = 44                                          // 速度門檻只適用於 44 MP 以上（Canon R5 為 44.76 MP）
@@ -19,14 +37,14 @@ const median = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]
 const num = s => s == null ? null : Number(s)
 const results = []
 for (const file of files(inputs, /\.(arw|cr2|cr3|crw|nef|nrw|raf|orf|rw2|dng|3fr|iiq|pef|srw)$/i)) {
-  const info = run('raw-identify', ['-v', file]).stdout || ''
+  const info = run(tool('raw-identify'), ['-v', file]).stdout || ''
   const pick = re => (re.exec(info) || [])[1]?.trim() || null
   const size = /^Image size:\s*(\d+)\s*x\s*(\d+)/m.exec(info)
   const megapixels = size ? Math.round(Number(size[1]) * Number(size[2]) / 1e4) / 100 : null
   const filter = pick(/^Filter pattern:\s*(.+)$/m)
   // X-Trans 的 pattern 為 6x6（長度 36），Bayer 為 2x2（長度 16）；RAF 一律視為 X-Trans
   const xtrans = /\.raf$/i.test(file) || (filter || '').replace(/\s/g, '').length > 16
-  const unpack = (run('raw-identify', ['-u', file]).stdout || '').split('\n')[0].split('\t')[1] || null
+  const unpack = (run(tool('raw-identify'), ['-u', file]).stdout || '').split('\n')[0].split('\t')[1] || null
   const entry = {
     ext: path.extname(file).slice(1).toUpperCase(), camera: pick(/^Camera:\s*(.+)$/m),
     size: size ? `${size[1]}x${size[2]}` : null, megapixels, unpack, xtrans,
@@ -63,13 +81,13 @@ for (const file of files(inputs, /\.(arw|cr2|cr3|crw|nef|nrw|raf|orf|rw2|dng|3fr
       runs: RUNS,
     }
   }
-  entry.embeddedPreview = step('simple_dcraw', ['-e', linkName])
-  entry.halfSize = step('dcraw_emu', ['-h', '-4', '-T', '-w', linkName])
-  entry.fullSize = step('dcraw_emu', ['-4', '-T', '-w', '-q', '3', linkName])
+  entry.embeddedPreview = step(tool('simple_dcraw'), ['-e', linkName])
+  entry.halfSize = step(tool('dcraw_emu'), ['-h', '-4', '-T', '-w', linkName])
+  entry.fullSize = step(tool('dcraw_emu'), ['-4', '-T', '-w', '-q', '3', linkName])
   // X-Trans 另測 1 趟 demosaic（-q 2）。尚未驗證：本機沒有 RAF 樣本，等拿到實拍 RAF 測過後才能採用此數字。
-  if (xtrans) { entry.onePassFlag = '-q 2'; entry.onePassDemosaic = step('dcraw_emu', ['-4', '-T', '-w', '-q', '2', linkName]) }
+  if (xtrans) { entry.onePassFlag = '-q 2'; entry.onePassDemosaic = step(tool('dcraw_emu'), ['-4', '-T', '-w', '-q', '2', linkName]) }
   // dcraw_emu -timing 分段（開檔／解包／處理），只跑一次，解析數字，不保存原始輸出（含路徑）
-  const r = run('dcraw_emu', ['-timing', '-4', '-T', '-w', '-q', '3', linkName], { cwd: tmp })
+  const r = run(tool('dcraw_emu'), ['-timing', '-4', '-T', '-w', '-q', '3', linkName], { cwd: tmp })
   const t = {}
   for (const m of `${r.stdout || ''}${r.stderr || ''}`.matchAll(/LibRaw::(open_file|unpack|dcraw_process)\(\):\s*([\d.]+)\s*msec/g)) t[m[1]] = +(Number(m[2]) / 1000).toFixed(4)
   entry.timingBreakdown = Object.keys(t).length ? { openSeconds: t.open_file ?? null, unpackSeconds: t.unpack ?? null, processSeconds: t.dcraw_process ?? null } : null
@@ -93,6 +111,5 @@ for (const file of files(inputs, /\.(arw|cr2|cr3|crw|nef|nrw|raf|orf|rw2|dng|3fr
   const t2 = s => s.ok ? s.seconds + 's' : '失敗'
   console.log(`${verdict}（僅涵蓋${COVERAGE}；${NOT_VERIFIED.join('、')}未驗證） ${path.basename(file)}  ${entry.camera || '無法辨識'}  ${megapixels ?? '?'} MP  內嵌 ${t2(entry.embeddedPreview)}／半尺寸 ${t2(entry.halfSize)}／全尺寸 ${t2(entry.fullSize)}／記憶體 ${peakMB ?? '未量到'} MB／速度門檻${perfGate}`)
 }
-const version = run('brew', ['list', '--versions', 'libraw']).stdout?.trim() || null
 if (!results.length) console.log('沒有找到 RAW 檔')
-save('raw.json', { libraw: version, results })
+save('raw.json', { libraw, results })
