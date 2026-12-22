@@ -92,7 +92,7 @@ button:disabled{cursor:default}
 .dropmini{margin:8px;padding:10px;border:1px dashed var(--line-strong);border-radius:3px;text-align:center;color:var(--muted);font:400 12px/16px var(--sans);flex:none}
 body.dragging .dropmini{border-color:var(--accent);color:var(--ink)}
 
-.main{display:grid;grid-template-rows:36px minmax(0,1fr) 28px;min-width:0;min-height:0}
+.main{display:grid;grid-template-rows:36px minmax(0,1fr) auto 28px;min-width:0;min-height:0}
 .tb{display:flex;align-items:center;gap:8px;padding:0 12px 0 16px;background:var(--panel);border-bottom:1px solid var(--line);min-width:0}
 .tb-name{font:600 13px/18px var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .viewer{position:relative;min-height:0;min-width:0;overflow:hidden;background:var(--canvas)}
@@ -115,6 +115,18 @@ body.dragging .dropmini{border-color:var(--accent);color:var(--ink)}
 .drop-big small{font:400 12px/16px var(--sans);color:var(--faint)}
 body.dragging .drop-big{border-color:var(--accent);background:var(--panel)}
 .empty-acts{display:flex;gap:8px;flex-wrap:wrap}
+.transport{display:grid;grid-template-columns:auto auto auto minmax(120px,1fr) auto auto auto auto auto minmax(0,320px);align-items:center;gap:6px;height:44px;padding:0 12px 0 12px;background:var(--panel);border-top:1px solid var(--line);font:400 12px/16px var(--sans);color:var(--muted);min-width:0}
+.tbtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:3px;background:none;color:var(--ink);flex:none}
+.tbtn:hover:not(:disabled){background:var(--hover)}
+.tbtn:active:not(:disabled){background:var(--active)}
+.tbtn:disabled{color:var(--dis);cursor:default}
+.tbtn[aria-pressed=true]{background:var(--active);border-color:var(--line-strong);color:var(--ink)}
+.scrub{width:100%;min-width:120px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer}
+.scrub:disabled{cursor:default;opacity:.45}
+.tc{color:var(--ink);white-space:nowrap}
+.tc-sep{color:var(--faint)}
+.tstat{min-width:0;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.tstat.warn{color:var(--warn)}
 .vnote{display:flex;align-items:center;gap:8px;padding:0 16px;background:var(--panel);border-top:1px solid var(--line);color:var(--muted);font:400 12px/16px var(--sans);white-space:nowrap;overflow:hidden}
 
 .insp{min-height:0;min-width:0;overflow:auto;background:var(--panel);border-left:1px solid var(--line)}

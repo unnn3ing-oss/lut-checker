@@ -16,6 +16,12 @@ window.addEventListener('drop', e => {
   }
 }, true)
 
+// 播放通道：主程序送來 MessagePort，原樣轉交給頁面。影格走這條通道，不經過 contextBridge（每張影格不必複製一次）。
+ipcRenderer.on('player:port', event => {
+  const port = event.ports && event.ports[0]
+  if (port) window.postMessage({ cgl: 'player-port' }, '*', [port])
+})
+
 contextBridge.exposeInMainWorld('cgl', {
   status: () => ipcRenderer.invoke('app:status'),
   openFiles: () => ipcRenderer.invoke('files:open'),

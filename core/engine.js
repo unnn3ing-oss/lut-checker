@@ -16,6 +16,8 @@ const ROTATE_FILTER = { 90: 'transpose=2', 180: 'hflip,vflip', 270: 'transpose=1
 const DECODE_WARN = '解碼時有警告輸出（影格數正確，檔案可能有損壞）'
 const JUDGE_TEXT = { probe: '測速中（硬解與軟解）', remeasure: '第一次結果偏慢，再量一次', cached: '沿用先前的判斷' }
 const ACTIVE = ['waiting', 'judging', 'queued', 'transcoding'] // waiting：等待測速；queued：已判斷，等待轉檔
+const HOLD_TEXT = '播放中，測速等待播放結束'
+const PLAY_WAIT = new Set(['waiting', 'judging']) // 這些狀態下還不能播放（判斷尚未完成）
 
 // 依序執行的佇列：前一項完成後才執行下一項。已取消的項目會很快回傳，不會卡住後面的項目。
 class Queue {
@@ -57,10 +59,25 @@ function coded(code, message) {
   return e
 }
 
+// 色彩資訊（預覽與播放共用）：一律回傳明確的範圍與矩陣，不交給 ffmpeg 的預設值。
+// 範圍：只有 pc 是全範圍，其餘（含未標記）為 tv。矩陣：來源是 YUV 矩陣就照用（RGB 或未標記則依高度判斷）；
+// 未標記時，高度 720 以上為 bt709，其餘為 bt601（smpte170m）。
+const YUV_MATRIX = new Set(['bt709', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020nc', 'bt2020c', 'fcc'])
+function colourOf(source) {
+  const c = source && source.colour ? source.colour : {}
+  const range = c.range === 'pc' ? 'pc' : 'tv'
+  const tagged = YUV_MATRIX.has(c.space) ? c.space : null
+  const space = tagged || (source && source.height >= 720 ? 'bt709' : 'smpte170m')
+  return { range, space }
+}
+
 // 以 ffmpeg 取一張影格，寬度上限 1280，輸出 PNG。
 // rotate：逆時針角度（代理檔用）；colour：來源的色彩範圍與色彩空間，代理檔要先宣告，才與原檔的預覽一致。
-async function ffFrame(children, file, { rotate = 0, noAutorotate = false, colour = {} }) {
-  const setp = [colour.range ? `range=${colour.range}` : null, colour.space ? `colorspace=${colour.space}` : null].filter(Boolean)
+// plain：影片畫格用。不寫入原色域與傳遞特性（PNG 的 cICP／gAMA 等標記），瀏覽器就不會另外做色彩轉換，
+// 讓靜態畫格與 WebGPU 播放的數值顯示一致（都以 sRGB 顯示 FFmpeg 轉出的 RGB）。
+async function ffFrame(children, file, { rotate = 0, noAutorotate = false, colour = {}, plain = false }) {
+  const setp = [colour.range ? `range=${colour.range}` : null, colour.space ? `colorspace=${colour.space}` : null,
+    plain ? 'color_primaries=unknown' : null, plain ? 'color_trc=unknown' : null].filter(Boolean)
   const vf = [ROTATE_FILTER[rotate], setp.length ? `setparams=${setp.join(':')}` : null, `scale=w=min(${FRAME_MAX_W}\\,iw):h=-2`].filter(Boolean).join(',')
   const args = ['-v', 'error', ...(noAutorotate ? ['-noautorotate'] : []), '-i', file, '-map', '0:v:0', '-frames:v', '1',
     '-vf', vf, '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1']
@@ -127,12 +144,15 @@ function createEngine(opts = {}) {
   const items = new Map() // id -> 內部紀錄（含實際路徑，不對外）
   const byReal = new Map() // 真實路徑 -> id
   const measureQ = new Queue()
+  const measureAborters = new Set() // 進行中的測速（hold 開始時中止，之後重新排隊）
   const transcodeQ = new Queue()
   const children = new Set() // 預覽用的子行程（close 時結束）
   let closed = false
   let measuring = false // 測速進行中：轉檔的 ffmpeg 暫停
+  let held = false // 播放中（hold）：不開始新的測速，轉檔的 ffmpeg 暫停
+  let holdWaiters = [] // 等待 hold 解除的測速
   let activeChild = null // 目前轉檔的 ffmpeg
-  let pausedChild = null // 因測速而暫停的轉檔 ffmpeg
+  let pausedChild = null // 因測速或播放而暫停的轉檔 ffmpeg
 
   // 清掉中斷執行留下超過 24 小時的暫存檔（只動快取資料夾內符合格式的檔案）
   try { route.cleanLeftovers(cacheDir) } catch { /* 快取資料夾不可用時忽略 */ }
@@ -182,25 +202,44 @@ function createEngine(opts = {}) {
     return rec.pipeline
   }
 
-  // 轉檔的 ffmpeg 出現時記下；若正在測速，立即暫停。
+  // 轉檔的暫停規則：測速中或播放中，轉檔的 ffmpeg 都要暫停（SIGSTOP）；兩者都結束後才繼續（SIGCONT）。
+  const shouldPause = () => measuring || held
+  const syncPause = () => {
+    if (shouldPause()) {
+      const c = activeChild
+      if (c && pausedChild !== c && c.exitCode === null && c.signalCode === null) {
+        c.kill('SIGSTOP')
+        pausedChild = c
+      }
+    } else if (pausedChild) {
+      pausedChild.kill('SIGCONT')
+      pausedChild = null
+    }
+  }
+  // 轉檔的 ffmpeg 出現時記下；若正在測速或播放，立即暫停。
   const onChild = c => {
     activeChild = c
     c.once('close', () => {
       if (activeChild === c) activeChild = null
       if (pausedChild === c) pausedChild = null
     })
-    if (measuring) { c.kill('SIGSTOP'); pausedChild = c }
+    if (shouldPause()) { c.kill('SIGSTOP'); pausedChild = c }
   }
-  const pauseTranscode = () => {
-    measuring = true
-    if (activeChild && activeChild.exitCode === null && activeChild.signalCode === null) {
-      activeChild.kill('SIGSTOP')
-      pausedChild = activeChild
-    }
-  }
-  const resumeTranscode = () => {
-    measuring = false
-    if (pausedChild) { pausedChild.kill('SIGCONT'); pausedChild = null }
+  const pauseTranscode = () => { measuring = true; syncPause() }
+  const resumeTranscode = () => { measuring = false; syncPause() }
+  // 播放中不開始新的測速：等到 hold(false) 才繼續。
+  // 取消（abort）也會解除等待，否則取消排隊中的測速會卡到播放結束。
+  const whenUnheld = sig => new Promise(resolve => {
+    if (!held || sig.aborted) return resolve()
+    const done = () => { sig.removeEventListener('abort', done); resolve() }
+    holdWaiters.push(done)
+    sig.addEventListener('abort', done, { once: true })
+  })
+  const hold = on => {
+    held = !!on
+    if (held) for (const c of measureAborters) c.abort() // 播放開始：中止進行中的測速，播放結束後再重新測速
+    syncPause()
+    if (!held) { const ws = holdWaiters; holdWaiters = []; ws.forEach(w => w()) }
   }
 
   async function startBuild(rec, sig) {
@@ -242,15 +281,35 @@ function createEngine(opts = {}) {
   async function judgeAndBuild(rec, sig, fresh) {
     rec.stage = 'judge'
     if (rec.photo) return put(rec, sig, { state: 'photo', reason: rec.raw ? 'RAW 照片，不需測速' : '靜態照片，不需測速', canBuildProxy: false })
-    put(rec, sig, { state: 'waiting', reason: '排隊等待測速' })
-    const j = await measureQ.run(() => {
-      if (sig.aborted) return null
-      pauseTranscode()
-      put(rec, sig, { state: 'judging', reason: JUDGE_TEXT.probe })
-      return route.judge(rec.originalPath, {
-        cacheDir, signal: sig, fresh, probeFn,
-        onProgress: e => put(rec, sig, { reason: JUDGE_TEXT[e.stage] || rec.reason }),
-      }).finally(resumeTranscode)
+    put(rec, sig, { state: 'waiting', reason: held ? HOLD_TEXT : '排隊等待測速' })
+    const j = await measureQ.run(async () => {
+      for (;;) {
+        if (sig.aborted) return null
+        await whenUnheld(sig)
+        if (sig.aborted) return null
+        const hc = new AbortController()
+        const link = () => hc.abort()
+        sig.addEventListener('abort', link, { once: true })
+        measureAborters.add(hc)
+        let r
+        pauseTranscode()
+        try {
+          put(rec, sig, { state: 'judging', reason: JUDGE_TEXT.probe })
+          r = await route.judge(rec.originalPath, {
+            cacheDir, signal: hc.signal, fresh, probeFn,
+            onProgress: e => put(rec, sig, { reason: JUDGE_TEXT[e.stage] || rec.reason }),
+          })
+        } finally {
+          resumeTranscode()
+          measureAborters.delete(hc)
+          sig.removeEventListener('abort', link)
+        }
+        if (!sig.aborted && hc.signal.aborted) { // 被播放中止：排隊等播放結束後重測
+          put(rec, sig, { state: 'waiting', reason: HOLD_TEXT })
+          continue
+        }
+        return r
+      }
     })
     if (sig.aborted || !j) return
     rec.judgement = j
@@ -377,6 +436,25 @@ function createEngine(opts = {}) {
     return true
   }
 
+  // 播放用的來源（只在主程序使用，路徑不會送到 renderer）。判斷尚未完成時拋出 NOT_READY。
+  function playSource(id) {
+    const rec = need(id)
+    if (rec.photo) throw coded('PHOTO', '靜態照片沒有影片播放')
+    if (PLAY_WAIT.has(rec.state)) throw coded('NOT_READY', '判斷完成後才能播放')
+    if (!rec.source || !rec.judgement || rec.state === 'unsupported') throw coded('UNSUPPORTED', '此檔案無法播放')
+    const colour = colourOf(rec.source)
+    if (rec.pref === 'proxy' && rec.state === 'proxy' && rec.proxyPath && rec.proxy) {
+      return {
+        id: rec.id, kind: 'proxy', path: rec.proxyPath, rotate: rec.source.rotation || 0, colour,
+        width: rec.proxy.width, height: rec.proxy.height, fps: rec.source.fps, hardware: false,
+      }
+    }
+    return {
+      id: rec.id, kind: 'original', path: rec.originalPath, rotate: rec.source.rotation || 0, colour,
+      width: rec.source.width, height: rec.source.height, fps: rec.source.fps, hardware: rec.judgement.mode === 'direct-hw',
+    }
+  }
+
   function setPreview(id, mode) {
     if (mode !== 'original' && mode !== 'proxy') throw new Error('預覽只能是 original 或 proxy')
     const rec = need(id)
@@ -395,10 +473,9 @@ function createEngine(opts = {}) {
     }
     if (v.preview === 'proxy' && rec.proxyPath) {
       const rotate = rec.source ? rec.source.rotation : 0
-      const colour = rec.source && rec.source.colour ? rec.source.colour : {}
-      return ffFrame(children, rec.proxyPath, { rotate, noAutorotate: true, colour })
+      return ffFrame(children, rec.proxyPath, { rotate, noAutorotate: true, colour: colourOf(rec.source), plain: true })
     }
-    return ffFrame(children, rec.originalPath, {})
+    return ffFrame(children, rec.originalPath, { colour: colourOf(rec.source), plain: true })
   }
 
   function add(paths) {
@@ -420,6 +497,7 @@ function createEngine(opts = {}) {
 
   return Object.assign(ee, {
     add, list: () => Array.from(items.values(), view), cancel, buildProxy, remeasure, deleteProxy, remove, setPreview, frame, close,
+    hold, playSource,
   })
 }
 

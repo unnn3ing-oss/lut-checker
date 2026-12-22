@@ -2,9 +2,24 @@
 const path = require('node:path')
 const fs = require('node:fs')
 const { execFileSync } = require('node:child_process')
-const { app, BrowserWindow, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, MessageChannelMain } = require('electron')
+const { createPlayer } = require('../core/player')
 
 app.setName('ColorGradeLab')
+
+// WebGPU：macOS 預設可用。只有開發時（未打包）且設定 P0_SOFTWARE_GPU，才改用軟體 GPU（swiftshader），供沒有 GPU 的 Linux 檢查畫面用。
+if (!app.isPackaged && process.env.P0_SOFTWARE_GPU) {
+  app.commandLine.appendSwitch('enable-unsafe-webgpu')
+  app.commandLine.appendSwitch('enable-unsafe-swiftshader')
+  app.commandLine.appendSwitch('use-webgpu-adapter', 'swiftshader')
+  app.commandLine.appendSwitch('enable-features', 'Vulkan')
+  app.commandLine.appendSwitch('use-vulkan', 'swiftshader')
+  app.commandLine.appendSwitch('use-angle', 'swiftshader')
+  app.commandLine.appendSwitch('disable-vulkan-surface')
+  app.commandLine.appendSwitch('ignore-gpu-blocklist')
+}
+// 自動化檢查用（開發時才生效）：CGL_TEST_CDP 指定遠端除錯埠。
+if (!app.isPackaged && process.env.CGL_TEST_CDP) app.commandLine.appendSwitch('remote-debugging-port', process.env.CGL_TEST_CDP)
 
 // macOS 的 GUI 程式不會繼承終端機的 PATH，Homebrew 的 ffmpeg 在 /opt/homebrew/bin。
 if (process.platform === 'darwin') {
@@ -23,6 +38,8 @@ const MEDIA_FILTERS = [
 let win = null
 let engine = null
 let engineError = ''
+let player = null
+let playerPort = null // 與 renderer 之間的 MessagePort（影格走這條通道，不經過 contextBridge）
 
 // 找 ffmpeg / ffprobe：先看環境變數（FFMPEG / FFPROBE），再找 PATH。
 function findTool (name, envName) {
@@ -75,7 +92,11 @@ function startEngine () {
   try {
     const mod = require(ENGINE_MODULE)
     engine = mod.createEngine({ cacheDir: undefined })
-    engine.on('change', item => send('engine:change', plain(item)))
+    player = createPlayer({ engine, send: msg => { if (playerPort) playerPort.postMessage(msg) } })
+    engine.on('change', item => {
+      send('engine:change', plain(item))
+      if (player) player.handleEngineChange(item)
+    })
   } catch (err) {
     engine = null
     engineError = '無法啟動核心引擎：' + (err && err.message ? err.message : String(err))
@@ -102,6 +123,14 @@ function checkId (id) {
 function checkMode (mode) {
   if (mode !== 'original' && mode !== 'proxy') throw new Error('預覽來源格式不正確')
   return mode
+}
+// 播放要求（來自 renderer 的 MessagePort）：素材編號、起始張數、循環、單張。
+function checkPlay (msg) {
+  const id = checkId(msg.id)
+  const frame = Number.isSafeInteger(msg.frame) && msg.frame >= 0 && msg.frame < 1e9 ? msg.frame : 0
+  const loop = msg.loop === true
+  const count = msg.count === 1 ? 1 : null
+  return { id, frame, loop, count }
 }
 function checkPaths (paths) {
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > 500) throw new Error('檔案清單格式不正確')
@@ -162,6 +191,33 @@ function registerIpc () {
   })
 }
 
+// 建立播放用的 MessagePort：port2 交給頁面（經由 preload 轉交），port1 留在主程序。
+function openPlayerPort () {
+  const { port1, port2 } = new MessageChannelMain()
+  stopPlayerPort() // 重新開啟通道（例如頁面重新載入）：先停止舊的播放
+  playerPort = port1
+  port1.on('close', () => { if (playerPort === port1) stopPlayerPort() })
+  port1.on('message', e => {
+    const msg = e.data || {}
+    if (!player) return
+    try {
+      if (msg.t === 'start') player.start(checkPlay(msg)).catch(err => sendPort({ t: 'error', run: 0, text: err.message }))
+      else if (msg.t === 'stop') player.stop()
+      else if (msg.t === 'ack' && Number.isSafeInteger(msg.run)) player.ack(msg.run)
+    } catch (err) {
+      sendPort({ t: 'error', run: 0, text: err.message })
+    }
+  })
+  port1.start()
+  return port2
+}
+function stopPlayerPort () {
+  if (player) player.stop()
+  if (playerPort) { try { playerPort.close() } catch { /* 已關閉 */ } }
+  playerPort = null
+}
+function sendPort (msg) { if (playerPort) playerPort.postMessage(msg) }
+
 function createWindow () {
   win = new BrowserWindow({
     width: 1440,
@@ -181,6 +237,12 @@ function createWindow () {
     }
   })
   const wc = win.webContents
+  // on（不是 once）：頁面重新載入時會再次送出通道
+  wc.on('did-finish-load', () => {
+    if (win && !win.isDestroyed()) wc.postMessage('player:port', null, [openPlayerPort()])
+  })
+  wc.on('render-process-gone', () => stopPlayerPort())
+  wc.on('destroyed', () => stopPlayerPort())
   // 不開新視窗、不導覽到其他頁面、不給任何權限。
   wc.setWindowOpenHandler(() => ({ action: 'deny' }))
   wc.on('will-navigate', e => e.preventDefault())
@@ -189,7 +251,11 @@ function createWindow () {
   wc.session.setPermissionCheckHandler(() => false)
 
   win.once('ready-to-show', () => win.show())
-  win.on('closed', () => { win = null })
+  win.on('closed', () => {
+    // 視窗關閉：停止播放（釋放 hold），斷開播放通道
+    stopPlayerPort()
+    win = null
+  })
   win.loadFile(path.join(__dirname, 'index.html'))
 
   if (TEST_HOOKS && process.env.CGL_TEST_ADD && engine) {
@@ -203,6 +269,7 @@ function createWindow () {
 // 結束前等待引擎關閉（最多 3 秒），之後才真正離開。
 let quitting = false
 function closeEngineThenQuit (event) {
+  if (player) player.stop()
   if (quitting || !engine) return
   event.preventDefault()
   quitting = true

@@ -30,7 +30,14 @@ const S = {
   tools: { ok: true, message: '' }, error: '',
   stage: { key: '', bitmap: null, token: 0, err: '' },
   thumbs: new Map(), thumbReq: new Set(),
-  pointer: false, deferred: false, timer: 0
+  pointer: false, deferred: false, timer: 0,
+  gpu: { ok: false, message: '', api: null }, // WebGPU 繪製（影片）；不可用時只顯示靜態畫格
+  port: null, // 與主程序的播放通道（MessagePort）
+  loop: false, // 循環播放（全域設定）
+  pos: new Map(), // 素材 id -> 目前張數（切換素材後保留）
+  media: new Map(), // 素材 id -> { total, fps, width, height }，來自播放通道
+  still: { key: '' }, // 目前 GPU 畫格對應的位置鍵，避免重複請求
+  play: newPlay()
 };
 
 /* 旋轉：engine.frame() 回傳的畫格已套用旋轉（原檔由 ffmpeg 自動旋轉，代理檔由引擎的 rotate 濾鏡處理），
@@ -45,7 +52,9 @@ function label (it) {
     case 'judging': return { short: '判斷中', full: '判斷中', tone: 'busy' };
     case 'queued': return { short: '等待轉檔', full: '等待轉檔', tone: 'busy' };
     case 'direct': return { short: '直接播放', full: '可直接播放（' + (hw ? '硬解' : '軟解') + '）' + (it.decisionCached ? ' · 沿用判斷' : ''), tone: 'ok' };
-    case 'transcoding': return { short: '轉代理 ' + pct(it) + '%', full: '轉代理中 ' + pct(it) + '%', tone: 'busy' };
+    case 'transcoding':
+      if (S.play.playing) return { short: '播放中，轉檔暫停', full: '播放中，轉檔暫停', tone: 'busy' };
+      return { short: '轉代理 ' + pct(it) + '%', full: '轉代理中 ' + pct(it) + '%', tone: 'busy' };
     case 'proxy': return { short: '代理就緒', full: '代理就緒' + (it.proxy && it.proxy.reused ? '（沿用快取）' : ''), tone: 'ok' };
     case 'no-proxy': return { short: '未建立代理', full: '尚未建立代理檔', tone: 'off' };
     case 'fallback': return { short: '代理失敗', full: '代理失敗，預覽原檔', tone: 'warn' };
@@ -208,7 +217,10 @@ function renderHeader () {
   let summary = '沒有背景工作';
   if (enc) {
     const eta = enc.progress && enc.progress.etaSec;
-    summary = '轉代理中 ' + pct(enc) + '%' + (eta != null ? ' · 約 ' + fmtMS(eta) + ' 後完成' : '') + (active.length > 1 ? ' · 另 ' + (active.length - 1) + ' 項' : '');
+    summary = S.play.playing
+      ? '播放中，轉檔暫停'
+      : '轉代理中 ' + pct(enc) + '%' + (eta != null ? ' · 約 ' + fmtMS(eta) + ' 後完成' : '');
+    summary += active.length > 1 ? ' · 另 ' + (active.length - 1) + ' 項' : '';
   } else if (active.length) {
     summary = active.length + ' 項判斷或等待中';
   }
@@ -242,7 +254,7 @@ function renderInspector () {
     case 'judging': desc = '正在量測前 3 秒的解碼速度，決定預覽來源。'; judge = judgeText(it); acts = B('cancel', '取消'); break;
     case 'direct': desc = '解碼速度夠快，預覽原檔即可，不需要代理檔。'; break;
     case 'transcoding': {
-      desc = '正在建立半解析度代理檔。可以繼續處理其他素材。';
+      desc = S.play.playing ? '播放中，轉檔已暫停，播放結束後會繼續建立代理檔。' : '正在建立半解析度代理檔。可以繼續處理其他素材。';
       const p = it.progress || {};
       const frames = p.frame != null && p.expected != null ? '<span class="num">' + esc(p.frame) + ' / ' + esc(p.expected) + ' 影格</span>' : '';
       progress = '<div class="progress"><i data-pct="' + pct(it) + '"></i></div>' +
@@ -352,6 +364,7 @@ function renderViewer () {
   const it = sel();
   $('#empty').hidden = S.items.length > 0;
   const stage = $('#stageWrap'), card = $('#msgCard'), badge = $('#badge'), ph = $('#ph'), chip = $('#tbChip');
+  const canvas2d = $('#stage'), gpuCanvas = $('#gpuStage');
   if (!it) {
     $('#tbName').textContent = '未選取素材';
     chip.hidden = true; stage.hidden = true; card.hidden = true; badge.hidden = true; ph.hidden = true;
@@ -377,20 +390,32 @@ function renderViewer () {
   }
 
   layoutStage(it);
-  ensureStage(it);
-  if (S.stage.err) {
+  const gpu = gpuMode(it);
+  const P = S.play;
+  canvas2d.hidden = gpu;
+  gpuCanvas.hidden = !gpu;
+  let err = '';
+  if (gpu) {
+    if (P.error && sameId(P.errorItem, it.id) && !P.playing) err = P.error;
+    else if (!P.playing && !P.pending && !P.waiting) requestStillIfNeeded(it);
+  } else {
+    ensureStage(it);
+    err = S.stage.err;
+  }
+  if (err) {
     stage.hidden = true; badge.hidden = true; ph.hidden = true; card.hidden = false;
-    card.innerHTML = '<p class="h2">無法取得畫格</p><p>' + esc(S.stage.err) + '</p>';
+    card.innerHTML = '<p class="h2">無法取得畫格</p><p>' + esc(err) + '</p>';
     return;
   }
   card.hidden = true;
   stage.hidden = false; ph.hidden = false;
+  ph.textContent = gpu && P.playing && sameId(P.item, it.id) ? '播放畫格（非色彩基準）' : '靜態畫格（非色彩基準）';
   const proxyOn = it.preview === 'proxy' && !!it.proxy;
   badge.hidden = false;
   badge.className = 'badge' + (proxyOn ? ' badge--proxy' : '');
   badge.innerHTML = (proxyOn ? '<svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>' : '') +
     '<span>' + esc(proxyOn ? '預覽來源：代理檔（半解析度）· 匯出仍用原檔' : '預覽來源：原檔') + '</span>';
-  drawStage();
+  if (!gpu) drawStage();
 }
 
 function renderFooter () {
@@ -415,11 +440,12 @@ function keyOf (el) { return el.dataset.key || (el.dataset.act ? el.dataset.act 
 function visible (el) { return el.getClientRects().length > 0 && !el.disabled; }
 function renderAll () {
   if (!find(S.selId)) S.selId = S.items.length ? S.items[0].id : null; // 素材由引擎事件加入時，自動選第一項
+  checkPlayTarget();
   const a = document.activeElement;
   const panel = a && a.closest ? a.closest('[data-panel]') : null;
   const pname = panel ? panel.dataset.panel : null;
   const k = a && a !== document.body ? keyOf(a) : null;
-  renderList(); renderHeader(); renderInspector(); renderViewer(); renderFooter(); renderEmpty();
+  renderList(); renderHeader(); renderInspector(); renderViewer(); renderTransport(); renderFooter(); renderEmpty();
   applyBars();
   if (!k) return;
   const root = pname ? document.querySelector('[data-panel="' + pname + '"]') : null;
@@ -486,7 +512,13 @@ async function act (name, id) {
   switch (name) {
     case 'import': return importFiles();
     case 'queue': S.popOpen = !S.popOpen; return renderAll();
-    case 'select': if (it) { S.selId = it.id; S.error = ''; } return renderAll();
+    case 'select':
+      if (it && !sameId(it.id, S.selId)) { stopPlayback(false); S.selId = it.id; S.error = ''; }
+      return renderAll();
+    case 'play': togglePlay(); return renderAll();
+    case 'step-back': stepFrame(-1); return renderAll();
+    case 'step-fwd': stepFrame(1); return renderAll();
+    case 'loop': toggleLoop(); return renderAll();
     case 'dlg-cancel': closeDlg(); return renderAll();
     case 'dlg-confirm': {
       const t = find(S.dlgId);
@@ -499,10 +531,341 @@ async function act (name, id) {
     case 'build': return it && attempt(() => api.buildProxy(it.id));
     case 'remeasure': return it && attempt(() => api.remeasure(it.id));
     case 'remove': return it && attempt(() => api.remove(it.id));
-    case 'src-original': return it && it.preview === 'proxy' && attempt(() => api.setPreview(it.id, 'original'));
-    case 'src-proxy': return it && it.state === 'proxy' && it.preview !== 'proxy' && attempt(() => api.setPreview(it.id, 'proxy'));
+    case 'src-original': if (it && it.preview === 'proxy') { stopPlayback(true); return attempt(() => api.setPreview(it.id, 'original')); } return;
+    case 'src-proxy': if (it && it.state === 'proxy' && it.preview !== 'proxy') { stopPlayback(true); return attempt(() => api.setPreview(it.id, 'proxy')); } return;
   }
 }
+
+/* 播放（WebGPU）：主程序解碼成原始影格，經 MessagePort 送來；這裡依時鐘顯示，每張處理完回傳確認（ack）。
+   同時只有一個播放；靜態畫格（單張）也走同一條路徑，讓檢視區與播放的顏色一致。 */
+const PLAY_PREROLL = 3; // 開始播放前先緩衝的張數
+const SEEK_DELAY = 100; // 拖曳時序列 seek 的最短間隔（毫秒）
+function newPlay () {
+  return {
+    playing: false, pending: false, waiting: false, mode: '', run: 0, item: null, srcKey: '',
+    width: 0, height: 0, fps: 24, total: 0, hw: false,
+    queue: [], started: false, ended: false, seg: -1, segStart: 0, shown: -1, dropped: 0, raf: 0,
+    notice: '', error: '', errorItem: null, scrubbing: false, seekTimer: 0, seekTo: null,
+    stillBusy: false, // 單張畫格要求尚未完成（拖曳時等它完成，再送最新位置）
+  };
+}
+const mediaOf = it => (it && S.media.get(String(it.id))) || null;
+const posOf = it => (it && S.pos.get(String(it.id))) || 0;
+const srcKeyOf = it => [it.preview || '', it.proxy ? 'p' : 'o'].join('|');
+const stillKeyOf = (it, pos) => [it.id, srcKeyOf(it), pos].join('|');
+const busyPlay = () => S.play.playing || S.play.pending || S.play.waiting;
+// 可以按播放的素材：已判斷（有來源），或判斷中（播放會等待判斷完成）。
+const canPlayItem = it => !!it && it.state !== 'photo' && it.state !== 'unsupported' && (!!it.source || isJudging(it));
+// 有底部播放列的素材：影片（非照片、非無法播放）
+const transportOn = it => !!it && it.state !== 'photo' && it.state !== 'unsupported' && (!!it.source || isJudging(it));
+// 檢視區用 WebGPU 畫格：WebGPU 可用、影片、已判斷
+const gpuMode = it => S.gpu.ok && !!it && !!it.source && it.state !== 'photo' && it.state !== 'unsupported' && !isJudging(it);
+function tcOf (frame, fps) {
+  const n = Math.max(1, Math.round(fps || 24));
+  const f = Math.max(0, Math.floor(frame));
+  const s = Math.floor(f / n);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60, f % n].map(v => String(v).padStart(2, '0')).join(':');
+}
+function sendPort (msg) { if (S.port) S.port.postMessage(msg); return !!S.port; }
+function ackFrame (run) { sendPort({ t: 'ack', run }); }
+function cancelRaf () { if (S.play.raf) cancelAnimationFrame(S.play.raf); S.play.raf = 0; }
+
+// 開始串流播放（從第 frame 張）。判斷中會由主程序等待，完成後自動開始。
+function playFrom (frame) {
+  const it = sel(), P = S.play;
+  if (!canPlayItem(it)) return;
+  if (!S.port || !S.gpu.ok) return;
+  cancelRaf();
+  P.playing = false; P.waiting = false; P.pending = true; P.mode = 'stream';
+  P.item = it.id; P.srcKey = srcKeyOf(it); P.queue = []; P.started = false; P.ended = false;
+  P.shown = -1; P.dropped = 0; P.error = ''; P.errorItem = null; P.notice = ''; P.run = 0; // 舊的影格不再顯示
+  S.pos.set(String(it.id), frame);
+  S.still.key = '';
+  sendPort({ t: 'start', id: it.id, frame, loop: S.loop });
+}
+
+// 單張畫格（暫停時顯示、拖曳與逐格移動用）。
+function requestStill (frame) {
+  const it = sel(), P = S.play;
+  if (!gpuMode(it) || !S.port) return;
+  cancelRaf();
+  P.playing = false; P.pending = false; P.waiting = false; P.mode = 'still';
+  P.item = it.id; P.srcKey = srcKeyOf(it); P.error = ''; P.errorItem = null; P.run = 0;
+  S.still.key = stillKeyOf(it, frame);
+  P.stillBusy = true;
+  sendPort({ t: 'start', id: it.id, frame, count: 1 });
+}
+function requestStillIfNeeded (it) {
+  const pos = posOf(it);
+  if (S.still.key === stillKeyOf(it, pos)) return;
+  if (!S.port) return;
+  const P = S.play;
+  if (!sameId(P.item, it.id)) { P.dropped = 0; P.error = ''; P.errorItem = null; }
+  P.item = it.id; P.srcKey = srcKeyOf(it); P.mode = 'still'; P.run = 0;
+  S.still.key = stillKeyOf(it, pos);
+  P.stillBusy = true;
+  sendPort({ t: 'start', id: it.id, frame: pos, count: 1 });
+}
+
+// 停止播放（暫停）。keepPos：保留目前張數（切換來源時）。
+function stopPlayback (keepPos) {
+  const P = S.play;
+  if (!busyPlay()) return;
+  const it = find(P.item);
+  if (keepPos && it && P.shown >= 0) S.pos.set(String(it.id), P.shown);
+  sendPort({ t: 'stop' });
+  cancelRaf();
+  P.playing = false; P.pending = false; P.waiting = false;
+  P.queue = []; P.run = 0; P.stillBusy = false;
+  // 畫面上的最後一張若就是目前位置，才算已顯示；否則清空，讓下次重新請求
+  if (it) S.still.key = P.shown >= 0 && P.shown === posOf(it) ? stillKeyOf(it, P.shown) : '';
+}
+
+function finishPlayback () {
+  const P = S.play;
+  cancelRaf();
+  P.playing = false; P.run = 0;
+  const it = find(P.item);
+  if (it && P.shown >= 0) { S.pos.set(String(it.id), P.shown); S.still.key = stillKeyOf(it, P.shown); }
+  renderAll();
+  announce('播放結束');
+}
+
+// 依播放時鐘顯示影格：每張在 n／fps 秒時顯示；落後時只顯示最新的一張，略過的算掉格。
+function tick (now) {
+  const P = S.play;
+  P.raf = 0;
+  if (!P.playing) return;
+  if (!P.started) {
+    if (P.queue.length < PLAY_PREROLL && !P.ended) { P.raf = requestAnimationFrame(tick); return; }
+    P.started = true;
+  }
+  let show = null;
+  while (P.queue.length) {
+    const f = P.queue[0];
+    if (f.n === 0 && f.seg !== P.seg) { P.seg = f.seg; P.segStart = now; } // 新一輪（循環）從這張開始計時
+    const due = P.segStart + (f.n * 1000) / P.fps;
+    if (due > now) break;
+    P.queue.shift();
+    if (show) { P.dropped++; ackFrame(show.run); }
+    show = f;
+  }
+  if (show) {
+    // 落後超過 250 毫秒：以現在為新的時間起點，之後的影格不會一次追趕
+    if (now - (P.segStart + (show.n * 1000) / P.fps) > 250) P.segStart = now - (show.n * 1000) / P.fps;
+    presentStream(show);
+  }
+  if (!P.queue.length && P.ended) return finishPlayback();
+  if (P.playing) P.raf = requestAnimationFrame(tick);
+}
+
+function presentStream (f) {
+  const P = S.play;
+  S.gpu.api.upload(f.buf, P.width, P.height);
+  S.gpu.api.present();
+  P.shown = f.abs;
+  S.pos.set(String(P.item), f.abs);
+  ackFrame(f.run);
+  renderTransport();
+}
+
+// 主程序送來的訊息
+function onPlayMsg (m) {
+  const P = S.play;
+  if (!m || typeof m !== 'object') return;
+  switch (m.t) {
+    case 'waiting':
+      P.waiting = true; P.pending = false; P.item = m.id; P.errorItem = null;
+      renderAll(); announce('判斷完成後會自動開始播放');
+      return;
+    case 'started': {
+      P.waiting = false; P.pending = false; P.run = m.run; P.item = m.id; P.error = ''; P.errorItem = null; P.notice = '';
+      P.width = m.width; P.height = m.height; P.fps = m.fps || 24; P.total = m.total || 0; P.hw = !!m.hardware;
+      S.media.set(String(m.id), { total: m.total || 0, fps: m.fps || 24, width: m.width, height: m.height });
+      const c = $('#gpuStage');
+      c.width = m.width; c.height = m.height;
+      if (S.gpu.api) S.gpu.api.setColour({ range: m.colour && m.colour.range, space: m.colour && m.colour.space, height: m.height });
+      if (m.count === 1) {
+        P.mode = 'still'; P.playing = false;
+      } else {
+        P.mode = 'stream'; P.playing = true; P.started = false; P.ended = false; P.queue = []; P.seg = -1; P.dropped = 0;
+        cancelRaf();
+        P.raf = requestAnimationFrame(tick);
+      }
+      renderAll();
+      return;
+    }
+    case 'frame':
+      if (m.run !== P.run) { ackFrame(m.run); return; } // 過期的影格：只確認，不顯示
+      if (P.mode === 'still') {
+        S.gpu.api.upload(m.buf, P.width, P.height);
+        S.gpu.api.present();
+        P.shown = m.abs;
+        S.pos.set(String(P.item), m.abs);
+        ackFrame(m.run);
+        P.stillBusy = false;
+        renderTransport();
+        flushSeek();
+        return;
+      }
+      P.queue.push(m);
+      return;
+    case 'end':
+      if (m.run !== P.run) return;
+      P.ended = true;
+      if (P.mode === 'stream' && P.playing && !P.queue.length) finishPlayback();
+      return;
+    case 'notice':
+      if (m.run === P.run || !m.run) { P.notice = m.text || ''; renderTransport(); }
+      return;
+    case 'error':
+      if (m.run !== P.run && m.run !== 0) return;
+      P.error = m.text || '播放失敗';
+      P.errorItem = P.item;
+      P.stillBusy = false;
+      cancelRaf();
+      P.playing = false; P.pending = false; P.waiting = false; P.queue = []; P.run = 0;
+      renderAll();
+      announce(P.error);
+      return;
+  }
+}
+
+// 素材被切換、移除，或預覽來源改變時停止播放（來源改變時保留張數）。
+function checkPlayTarget () {
+  const P = S.play;
+  if (!busyPlay()) return;
+  const it = sel();
+  if (!it || !sameId(it.id, P.item)) return stopPlayback(false);
+  if (it.state === 'unsupported' || it.state === 'photo') return stopPlayback(false);
+  if (P.srcKey && srcKeyOf(it) !== P.srcKey) { stopPlayback(true); S.still.key = ''; return; }
+}
+
+function togglePlay () {
+  if (busyPlay()) return stopPlayback(true);
+  const it = sel(), m = mediaOf(it);
+  let f = posOf(it);
+  if (m && m.total && f >= m.total - 1) f = 0; // 已在結尾：從頭開始
+  playFrom(f);
+}
+function stepFrame (delta) {
+  const it = sel();
+  if (!transportOn(it) || !gpuMode(it)) return;
+  if (busyPlay()) stopPlayback(true);
+  const m = mediaOf(it);
+  const max = m && m.total ? m.total - 1 : Infinity;
+  const f = Math.min(max, Math.max(0, posOf(it) + delta));
+  S.pos.set(String(it.id), f);
+  requestStill(f);
+}
+function toggleLoop () {
+  S.loop = !S.loop;
+  announce(S.loop ? '已開啟循環播放' : '已關閉循環播放');
+  if (S.play.playing) playFrom(S.play.shown >= 0 ? S.play.shown : posOf(sel()));
+}
+// 拖曳播放位置：限制送出頻率；播放中重新開始，暫停時顯示該張。
+function scheduleSeek (frame) {
+  const P = S.play;
+  P.seekTo = frame;
+  if (P.seekTimer) return;
+  P.seekTimer = setTimeout(() => { P.seekTimer = 0; flushSeek(); }, SEEK_DELAY);
+}
+// 送出拖曳的最新位置。暫停時若上一張還沒完成，等它完成後（onPlayMsg 的 frame）再送，不累積請求。
+function flushSeek () {
+  const P = S.play;
+  if (P.seekTo == null) return;
+  if (!busyPlay() && P.stillBusy) return;
+  const target = P.seekTo;
+  P.seekTo = null;
+  const it = sel();
+  if (!it) return;
+  S.pos.set(String(it.id), target);
+  if (busyPlay()) playFrom(target);
+  else requestStill(target);
+  renderAll();
+}
+
+// 底部播放列：只更新文字與狀態，不重建按鈕（保留鍵盤焦點）。
+function renderTransport () {
+  const it = sel(), bar = $('#transport');
+  const on = transportOn(it);
+  bar.hidden = !on;
+  if (!on) return;
+  const P = S.play, ok = S.gpu.ok, m = mediaOf(it);
+  const here = P.playing && sameId(P.item, it.id);
+  const busy = here || (busyPlay() && sameId(P.item, it.id));
+  const pos = here && P.shown >= 0 ? P.shown : posOf(it);
+  const fps = m ? m.fps : 24, total = m ? m.total : 0;
+  const can = ok && canPlayItem(it);
+  const playBtn = $('#tPlay');
+  playBtn.disabled = !can;
+  playBtn.setAttribute('aria-label', busy ? '暫停' : '播放');
+  playBtn.title = (busy ? '暫停' : '播放') + '（Space）';
+  $('#tPlayIc').setAttribute('href', busy ? '#i-pause' : '#i-play');
+  $('#tPrev').disabled = !ok || !total;
+  $('#tNext').disabled = !ok || !total;
+  const sc = $('#tScrub');
+  sc.disabled = !ok || !total;
+  sc.max = String(Math.max(0, total - 1));
+  if (!P.scrubbing) sc.value = String(pos);
+  $('#tTc').textContent = tcOf(pos, fps);
+  $('#tTotal').textContent = total ? tcOf(total, fps) : '--:--:--:--';
+  $('#tFrame').textContent = total ? '第 ' + (pos + 1) + ' 格 / ' + total : '—';
+  const loop = $('#tLoop');
+  loop.disabled = !ok;
+  loop.setAttribute('aria-pressed', String(S.loop));
+  let status;
+  if (!ok) status = S.gpu.message;
+  else if (P.error && sameId(P.errorItem, it.id)) status = P.error;
+  else if (P.waiting && sameId(P.item, it.id)) status = '判斷完成後自動開始播放';
+  else if (P.pending && sameId(P.item, it.id)) status = '準備播放中';
+  else if (here) status = '播放中' + (P.hw ? '（硬解）' : '');
+  else if (!it.source) status = '判斷完成後才能播放';
+  else status = '已暫停';
+  if (here && P.notice) status += ' · ' + P.notice;
+  const st = $('#tStat');
+  st.textContent = status + (ok && sameId(P.item, it.id) && P.dropped ? ' · 掉格 ' + P.dropped : '');
+  st.className = 'tstat' + (ok && sameId(P.item, it.id) && P.dropped ? ' warn' : '');
+}
+
+// 鍵盤：不搶走按鈕與輸入框的按鍵。空白鍵播放／暫停，←→ 逐格，L 循環。
+// 焦點在按鈕上時，← → 與 L 仍然生效；空白鍵在素材清單的按鈕上也生效（其他按鈕保留原生的空白鍵行為）。
+// 輸入框、滑桿與可編輯區域不攔截。長按的空白鍵與 L 不重複觸發。
+function transportKey (e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return false;
+  if (!S.port && !S.gpu.ok) return false;
+  const t = e.target && e.target.closest ? e.target : null;
+  if (t && t.closest('input,textarea,select,[contenteditable="true"]')) return false;
+  if (!transportOn(sel())) return false;
+  const isSpace = e.key === ' ' || e.key === 'Spacebar';
+  if (isSpace && t && t.closest('button') && !t.closest('.media')) return false;
+  let handled = true;
+  switch (e.key) {
+    case ' ': case 'Spacebar': if (!e.repeat) togglePlay(); break;
+    case 'ArrowLeft': stepFrame(-1); break;
+    case 'ArrowRight': stepFrame(1); break;
+    case 'l': case 'L': if (!e.repeat) toggleLoop(); break;
+    default: handled = false;
+  }
+  if (handled) { e.preventDefault(); renderAll(); }
+  return handled;
+}
+
+// 拖曳位置（滑桿）
+(function bindScrub () {
+  const sc = $('#tScrub');
+  sc.addEventListener('pointerdown', () => { S.play.scrubbing = true; });
+  document.addEventListener('pointerup', () => { S.play.scrubbing = false; }, true);
+  document.addEventListener('pointercancel', () => { S.play.scrubbing = false; }, true);
+  sc.addEventListener('input', () => {
+    const it = sel();
+    if (!it || !gpuMode(it)) return;
+    const f = Number(sc.value) || 0;
+    S.pos.set(String(it.id), f);
+    scheduleSeek(f);
+    renderTransport();
+  });
+})();
 
 /* 事件 */
 document.addEventListener('pointerdown', () => { S.pointer = true; }, true);
@@ -536,7 +899,16 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
-  if (e.key === 'Escape' && S.popOpen) { S.popOpen = false; renderAll(); $('#qBtn').focus(); }
+  if (e.key === 'Escape' && S.popOpen) { S.popOpen = false; renderAll(); $('#qBtn').focus(); return; }
+  transportKey(e);
+});
+// 素材清單按鈕上的空白鍵：放開時一併吞掉，避免觸發按鈕的點擊（與 keydown 的播放切換不重複）
+document.addEventListener('keyup', e => {
+  if ((e.key === ' ' || e.key === 'Spacebar') && e.target && e.target.closest && e.target.closest('.media')) e.preventDefault();
+});
+// 切到背景時停止播放（保留位置）
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && busyPlay()) { stopPlayback(true); renderAll(); }
 });
 new ResizeObserver(() => {
   const it = sel();
@@ -544,7 +916,46 @@ new ResizeObserver(() => {
 }).observe($('#viewer'));
 
 /* 啟動 */
+window.addEventListener('message', e => {
+  if (e.source !== window || !e.data || e.data.cgl !== 'player-port') return;
+  const port = e.ports && e.ports[0];
+  if (!port) return;
+  S.port = port;
+  port.onmessage = ev => onPlayMsg(ev.data);
+  port.start();
+  renderAll();
+});
+async function initGpu () {
+  try {
+    S.gpu.api = await window.CglGpu.create($('#gpuStage'), { onLost: onGpuLost });
+    S.gpu.ok = true;
+    S.gpu.message = '';
+  } catch (err) {
+    S.gpu.ok = false;
+    S.gpu.message = '無法使用 WebGPU（' + errText(err) + '），只能預覽靜態畫格，不能播放。';
+  }
+  renderAll();
+}
+// 圖形裝置遺失：停止播放（保留位置）；第一次嘗試重建，之後再遺失就只能看靜態畫格。
+function onGpuLost () {
+  if (busyPlay()) stopPlayback(true);
+  S.play.stillBusy = false;
+  S.play.seekTo = null;
+  S.still.key = '';
+  S.gpu.ok = false;
+  S.gpu.api = null;
+  if (!S.gpu.retried) {
+    S.gpu.retried = true;
+    S.gpu.message = '圖形裝置已遺失，正在重建…';
+    renderAll();
+    initGpu();
+    return;
+  }
+  S.gpu.message = '圖形裝置已遺失，只能預覽靜態畫格，不能播放。';
+  renderAll();
+}
 async function init () {
+  initGpu();
   try {
     S.tools = await api.status();
   } catch (err) {
