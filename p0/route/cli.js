@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 'use strict'
-// 用法：node route/cli.js <影片檔或資料夾>…
-// 環境變數：ROUTE_FORCE=proxy 強制走代理檔路徑（測試用）；FFMPEG／FFPROBE 指定執行檔。
+// 用法：node route/cli.js [--fresh] <影片檔或資料夾>…
+// --fresh：略過判斷紀錄，重新測速（結果仍會寫入紀錄）。
+// 環境變數：ROUTE_FORCE=proxy 強制走代理檔路徑（測試用，不讀也不寫判斷紀錄）；FFMPEG／FFPROBE 指定執行檔。
 // 結果寫入 p0/results/route.json，不含絕對路徑。代理檔實際位置只印在終端機。
 const fs = require('fs'), path = require('path')
 const { spawnSync } = require('child_process')
-const { route, HW_MIN_SPEED, SW_MIN_SPEED } = require('./route')
+const { route, defaultCacheDir, cleanLeftovers, HW_MIN_SPEED, SW_MIN_SPEED } = require('./route')
 
 const RESULTS = path.join(__dirname, '..', 'results')
 const EXT = /\.(mp4|mov|mxf|mkv|webm|m4v|avi|mts|m2ts)$/i
-const inputs = process.argv.slice(2)
-if (!inputs.length) { console.error('用法：node route/cli.js <影片檔或資料夾>…'); process.exit(1) }
+const fresh = process.argv.includes('--fresh')
+const inputs = process.argv.slice(2).filter(a => a !== '--fresh')
+if (!inputs.length) { console.error('用法：node route/cli.js [--fresh] <影片檔或資料夾>…'); process.exit(1) }
 const force = process.env.ROUTE_FORCE || null
 
 // 資料夾遞迴展開，只收影片副檔名；單一檔案則照收（用來測試非影片與損壞檔）
@@ -36,6 +38,8 @@ const ffmpegVersion = () => {
 }
 
 async function main() {
+  // 清掉中斷執行留下超過 24 小時的暫存檔（只動快取資料夾內的 *.partial.mov 與 *.json.tmp）
+  cleanLeftovers(defaultCacheDir())
   const files = expand(inputs)
   const results = []
   for (const file of files) {
@@ -43,17 +47,18 @@ async function main() {
     const show = process.stderr.isTTY
     let r
     try {
-      r = await route(file, { force, onProgress: e => { if (show && e.stage === 'encode') process.stderr.write(`  轉檔中 ${name}：${e.frame}/${e.expected}\r`) } })
+      r = await route(file, { force, fresh, onProgress: e => { if (show && e.stage === 'encode') process.stderr.write(`  轉檔中 ${name}：${e.frame}/${e.expected}\r`) } })
     } catch (e) {
       // 單一檔案的意外錯誤只記錄代碼，不中斷其他檔案
       const code = /^E[A-Z]+$/.test(e && e.code) ? e.code : 'UNKNOWN'
-      r = { mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: { hw: null, sw: null }, seconds: 0, decodeWarning: false, reason: `內部錯誤（${code}）` }
+      r = { mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: { hw: null, sw: null }, seconds: 0, decodeWarning: false, decisionCached: false, reason: `內部錯誤（${code}）` }
     }
     const sp = r.speeds
     const spText = `硬解 ${sp.hw ?? '—'}x / 軟解 ${sp.sw ?? '—'}x`
     const proxyText = r.proxy ? `${r.proxy.path}${r.proxy.reused ? '（沿用快取）' : ''}` : '—'
     const mode = { 'direct-hw': '直接播放（硬解）', 'direct-sw': '直接播放（軟解）', proxy: '代理檔', fallback: '退回原檔', unsupported: '不支援' }[r.mode]
-    console.log(`${name}  ${mode}  ${r.reason}  ${spText}  耗時 ${r.seconds}s  代理檔：${proxyText}`)
+    const tag = r.decisionCached ? '  沿用判斷' : ''
+    console.log(`${name}  ${mode}${tag}  ${r.reason}  ${spText}  耗時 ${r.seconds}s  代理檔：${proxyText}`)
     if (r.decodeWarning) console.log('  ⚠ 解碼時有警告輸出（影格數正確，檔案可能有損壞）')
     if (r.warning) console.log(`  ⚠ ${r.warning}`)
     results.push({
@@ -65,6 +70,7 @@ async function main() {
       source: r.source,
       proxy: r.proxy ? { file: path.basename(r.proxy.path), width: r.proxy.width, height: r.proxy.height, frames: r.proxy.frames, decodePath: r.proxy.decodePath, reused: r.proxy.reused } : null,
       decodeWarning: !!r.decodeWarning,
+      decisionCached: !!r.decisionCached,
       warning: r.warning || null,
     })
   }

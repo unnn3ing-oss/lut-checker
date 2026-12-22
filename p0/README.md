@@ -121,11 +121,14 @@ node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full] [--lt]
 node --test route/route.test.js                 # 單元測試（決策函式、轉檔參數、快取鍵）
 node route/cli.js <檔案或資料夾>…               # 每個檔案印一行，結果寫入 results/route.json
 ROUTE_FORCE=proxy node route/cli.js <…>        # 強制走代理檔路徑（機器太快或太慢時測試用）
+node route/cli.js --fresh <…>                  # 略過判斷紀錄，重新測速
 ```
 
 - 門檻：硬解 ≥ 1.5 倍、軟解 ≥ 2 倍影格率（`route/route.js` 的 `HW_MIN_SPEED`、`SW_MIN_SPEED`）。測速只解前 3 秒。
 - 代理檔寫入使用者快取資料夾（macOS 為 `~/Library/Caches/ColorGradeLab/proxy`，其他為 `$XDG_CACHE_HOME` 或 `~/.cache`），不放在原檔旁邊。先寫暫存檔，影格數與來源相同才改名；失敗會刪除暫存檔並退回原檔（`mode: "fallback"`）。
 - 快取鍵為真實路徑、大小、修改時間與編碼設定；命中時不重新轉檔。
+- 判斷紀錄（`*.decision.json`）與代理檔放在同一快取資料夾，鍵為真實路徑、大小、修改時間、判斷規則版本、門檻與 ffmpeg 版本。再次開啟同一檔案時直接沿用判斷（結果標示「沿用判斷」，約 0.1 秒），代理檔若被刪掉會重建。`fallback` 與 `unsupported` 不寫入紀錄；強制走代理檔的結果也不寫入。紀錄損壞時忽略並重新測速。
+- 每次啟動會清掉快取資料夾內超過 24 小時的 `*.partial.mov` 與 `*.json.tmp`（中斷執行的殘留），不動其他檔案。
 - 結果物件的 `source`（色彩標記、範圍、旋轉）一律來自原檔。代理檔不保證保留這些資訊，App 匯出必須用 `originalPath`。
 - 代理檔以 `-noautorotate` 轉檔，旋轉資訊不在代理檔內，App 要套用 `source.rotation`。
 

@@ -94,9 +94,15 @@ function runTool(cmd, args, onStdout) {
   })
 }
 
-async function missingTool() {
-  for (const cmd of [FFMPEG, FFPROBE]) if ((await runTool(cmd, ['-version'])).missing) return true
-  return false
+// 執行檔是否存在，以及 ffmpeg 版本字串（判斷紀錄的快取鍵用）。每個行程只查一次，約幾十毫秒。
+let toolPromise = null
+function toolInfo() {
+  if (!toolPromise) toolPromise = (async () => {
+    for (const cmd of [FFMPEG, FFPROBE]) if ((await runTool(cmd, ['-version'])).missing) return { missing: true, version: null }
+    const v = await runTool(FFMPEG, ['-version'])
+    return { missing: false, version: (v.stdout.split('\n')[0] || '').trim() }
+  })()
+  return toolPromise
 }
 
 // 整個檔案的 packet 數（視訊一個 packet 一張影格）；seconds 有值時只數前幾秒
@@ -176,6 +182,47 @@ function rmQuiet(file) {
   try { fs.rmSync(file, { force: true }) } catch { /* 忽略 */ }
 }
 
+// 判斷紀錄：同一檔案（真實路徑、大小、修改時間）在相同規則與 ffmpeg 版本下，不必重新測速。
+const DECISION_VERSION = 1 // 判斷規則或測速方法改變時遞增
+const DECISIONS = ['direct-hw', 'direct-sw', 'proxy']
+function decisionKey({ real, size, mtimeMs, ffmpeg }) {
+  const thresholds = { HW_MIN_SPEED, SW_MIN_SPEED, BENCH_SECONDS, MIN_FRAME_SHARE }
+  return crypto.createHash('sha256').update(JSON.stringify({ v: DECISION_VERSION, real, size, mtimeMs, thresholds, ffmpeg })).digest('hex').slice(0, 32)
+}
+// 讀不到、格式不對或版本不同都視為沒有紀錄
+function readDecision(dir, dkey) {
+  try {
+    const r = JSON.parse(fs.readFileSync(path.join(dir, dkey + '.decision.json'), 'utf8'))
+    const ok = r && r.v === DECISION_VERSION && DECISIONS.includes(r.decision) && r.info && r.info.colour && r.speeds && typeof r.reason === 'string'
+    return ok ? r : null
+  } catch { return null }
+}
+// 先寫唯一暫存檔再改名（原子寫入）；寫不進去就不快取，不影響結果
+function writeDecision(dir, dkey, record) {
+  const tmp = path.join(dir, `${dkey}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.json.tmp`)
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(tmp, JSON.stringify({ v: DECISION_VERSION, ...record }, null, 2))
+    fs.renameSync(tmp, path.join(dir, dkey + '.decision.json'))
+  } catch { rmQuiet(tmp) }
+}
+const LEFTOVER_AGE_MS = 24 * 3600 * 1000
+// 清除中斷執行留下的暫存檔（超過 24 小時）。只看快取資料夾本身，只動 *.partial.mov 與 *.json.tmp。
+function cleanLeftovers(dir, now = Date.now()) {
+  let names = []
+  try { names = fs.readdirSync(dir) } catch { return 0 }
+  let n = 0
+  for (const name of names) {
+    if (!/\.partial\.mov$|\.json\.tmp$/.test(name)) continue
+    const f = path.join(dir, name)
+    try {
+      const st = fs.statSync(f)
+      if (st.isFile() && now - st.mtimeMs > LEFTOVER_AGE_MS) { fs.rmSync(f); n++ }
+    } catch { /* 忽略 */ }
+  }
+  return n
+}
+
 class RouteError extends Error {
   constructor(code) { super(code); this.code = code }
 }
@@ -217,7 +264,7 @@ async function buildAndStore(file, info, { platform, hwAllowed, cacheDir, key, o
     const mov = path.join(cacheDir, key + '.mov')
     fs.renameSync(partial, mov)
     partials.delete(partial)
-    const manifest = { frames: built.frames, decodePath: built.decodePath, width: built.W, height: built.H, sizeBytes: fs.statSync(mov).size }
+    const manifest = { frames: built.frames, decodePath: built.decodePath, width: built.W, height: built.H, sizeBytes: fs.statSync(mov).size, decodeWarning: built.decodeWarning }
     const tmp = partial.replace(/\.partial\.mov$/, '.json.tmp')
     fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2))
     fs.renameSync(tmp, path.join(cacheDir, key + '.json'))
@@ -231,42 +278,57 @@ async function buildAndStore(file, info, { platform, hwAllowed, cacheDir, key, o
   }
 }
 
-// route(file, { cacheDir, onProgress, force })
-// force: 'proxy' 時強制走代理檔路徑（測試用，只在能解碼時生效）。
+// route(file, { cacheDir, onProgress, force, fresh })
+// force: 'proxy' 時強制走代理檔路徑（測試用）；強制的結果不讀也不寫判斷紀錄。
+// fresh: 跳過判斷紀錄重新測速，結果仍寫入紀錄。
 async function route(file, opts = {}) {
   const onProgress = opts.onProgress || (() => {})
   const cacheDir = opts.cacheDir || defaultCacheDir()
   const originalPath = path.resolve(file)
   const t0 = Date.now()
-  const done = r => ({ originalPath, decodeWarning: false, ...r, seconds: +((Date.now() - t0) / 1000).toFixed(2) })
+  const done = r => ({ originalPath, decodeWarning: false, decisionCached: false, ...r, seconds: +((Date.now() - t0) / 1000).toFixed(2) })
   const none = { hw: null, sw: null }
 
-  if (await missingTool()) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: none, reason: '找不到 FFmpeg' })
+  const tools = await toolInfo()
+  if (tools.missing) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: none, reason: '找不到 FFmpeg' })
   let stat
   try { stat = fs.statSync(originalPath) } catch { return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: none, reason: '找不到檔案' }) }
+  const real = fs.realpathSync(originalPath)
+  const dkey = decisionKey({ real, size: stat.size, mtimeMs: stat.mtimeMs, ffmpeg: tools.version })
 
-  onProgress({ stage: 'probe', file: path.basename(originalPath) })
-  const p = await probe(originalPath)
-  const speeds = { hw: p.hw && p.hw.ok ? p.hw.speed : null, sw: p.sw && p.sw.ok ? p.sw.speed : null }
-  if (!p.ok) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds, reason: p.error })
-
-  const natural = decide({ hw: p.hw, sw: p.sw })
-  const forced = opts.force === 'proxy' && natural !== 'unsupported'
-  const decision = forced ? 'proxy' : natural
-  const reason = (forced ? '強制走代理檔（測試用）；' : '') + explain(natural, { hw: p.hw, sw: p.sw })
-  const base = { originalPath, source: p.info, speeds, reason }
-  if (decision === 'unsupported') return done({ ...base, mode: 'unsupported', playPath: null, proxy: null })
-  if (decision !== 'proxy') {
-    const warn = decision === 'direct-hw' ? !!p.hw.warning : !!p.sw.warning
-    return done({ ...base, mode: decision, playPath: originalPath, proxy: null, decodeWarning: warn })
+  let decision, reason, info, speeds, hwOk, decodeWarning, decisionCached = false
+  const rec = !opts.force && !opts.fresh ? readDecision(cacheDir, dkey) : null
+  if (rec) {
+    ({ decision, reason, info, speeds, hwOk, decodeWarning } = rec)
+    decisionCached = true
+    onProgress({ stage: 'cached', file: path.basename(originalPath) })
+  } else {
+    onProgress({ stage: 'probe', file: path.basename(originalPath) })
+    const p = await probe(originalPath)
+    speeds = { hw: p.hw && p.hw.ok ? p.hw.speed : null, sw: p.sw && p.sw.ok ? p.sw.speed : null }
+    if (!p.ok) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds, reason: p.error })
+    const natural = decide({ hw: p.hw, sw: p.sw })
+    const naturalReason = explain(natural, { hw: p.hw, sw: p.sw })
+    if (natural === 'unsupported') return done({ mode: 'unsupported', playPath: null, source: p.info, proxy: null, speeds, reason: naturalReason })
+    const forced = opts.force === 'proxy'
+    decision = forced ? 'proxy' : natural
+    reason = (forced ? '強制走代理檔（測試用）；' : '') + naturalReason
+    info = p.info
+    hwOk = !!(p.hw && p.hw.ok)
+    decodeWarning = decision === 'direct-hw' ? !!p.hw.warning : decision === 'direct-sw' ? !!p.sw.warning : false
+    // 只快取真實測得的結果；強制的結果不寫入。fallback 與 unsupported 不寫入（可能是暫時性的）
+    if (!forced) writeDecision(cacheDir, dkey, { decision, reason, info, speeds, hwOk, decodeWarning })
   }
 
-  // 代理檔路徑：快取在 cacheDir，絕不放在原檔旁邊
+  const base = { originalPath, source: info, speeds, reason, decisionCached }
+  if (decision !== 'proxy') return done({ ...base, mode: decision, playPath: originalPath, proxy: null, decodeWarning })
+
+  // 代理檔路徑：快取在 cacheDir，絕不放在原檔旁邊。命中時只做有效性檢查，不再測速。
   const platform = os.platform()
-  const settings = { v: PROXY_VERSION, platform, enc: platform === 'darwin' ? 'prores_videotoolbox proxy' : 'prores_ks 0', W: half(p.info.width), H: half(p.info.height) }
-  const key = cacheKey({ real: fs.realpathSync(originalPath), size: stat.size, mtimeMs: stat.mtimeMs, settings })
+  const settings = { v: PROXY_VERSION, platform, enc: platform === 'darwin' ? 'prores_videotoolbox proxy' : 'prores_ks 0', W: half(info.width), H: half(info.height) }
+  const key = cacheKey({ real, size: stat.size, mtimeMs: stat.mtimeMs, settings })
   const hit = reuse(cacheDir, key)
-  if (hit) return done({ ...base, mode: 'proxy', playPath: hit.path, proxy: { ...hit, reused: true }, decodeWarning: false })
+  if (hit) return done({ ...base, mode: 'proxy', playPath: hit.path, proxy: { ...hit, reused: true }, decodeWarning: !!hit.decodeWarning })
 
   const onInt = () => {
     for (const c of running) c.kill('SIGKILL')
@@ -277,7 +339,7 @@ async function route(file, opts = {}) {
   try {
     let job = inflight.get(key)
     if (!job) {
-      job = buildAndStore(originalPath, p.info, { platform, hwAllowed: !!(p.hw && p.hw.ok), cacheDir, key, onProgress })
+      job = buildAndStore(originalPath, info, { platform, hwAllowed: hwOk, cacheDir, key, onProgress })
       inflight.set(key, job)
       const clear = () => inflight.delete(key)
       job.then(clear, clear)
@@ -292,6 +354,6 @@ async function route(file, opts = {}) {
 }
 
 module.exports = {
-  decide, explain, probe, route, transcodeArgs, cacheKey, rotationOf, half, parseCount, hwFormat, partialPath,
-  defaultCacheDir, missingTool, HW_MIN_SPEED, SW_MIN_SPEED,
+  decide, explain, probe, route, transcodeArgs, cacheKey, decisionKey, rotationOf, half, parseCount, hwFormat, partialPath,
+  defaultCacheDir, toolInfo, cleanLeftovers, DECISION_VERSION, HW_MIN_SPEED, SW_MIN_SPEED,
 }

@@ -164,7 +164,7 @@ const os = require('os'), fs = require('fs')
 const { spawnSync } = require('child_process')
 const FFMPEG = process.env.FFMPEG || 'ffmpeg', FFPROBE = process.env.FFPROBE || 'ffprobe'
 const HAVE_FFMPEG = !spawnSync(FFMPEG, ['-version']).error && !spawnSync(FFPROBE, ['-version']).error
-const { route } = require('./route')
+const { route, decisionKey, cleanLeftovers, DECISION_VERSION } = require('./route')
 
 function fixture(dir, name, extra = []) {
   const out = path.join(dir, name)
@@ -215,4 +215,82 @@ test('同一檔案的並行請求共用一份轉檔，不留暫存檔', { skip: 
   assert.equal(b.mode, 'proxy')
   assert.equal(a.playPath, b.playPath)
   assert.deepEqual(fs.readdirSync(cache).filter(n => n.includes('partial')), [])
+})
+
+test('判斷紀錄鍵：路徑、大小、修改時間、ffmpeg 版本任一改變就不同', () => {
+  const base = { real: '/a/b.mov', size: 100, mtimeMs: 5, ffmpeg: 'ffmpeg 9' }
+  const k = decisionKey(base)
+  assert.equal(k, decisionKey({ ...base }))
+  for (const change of [{ real: '/a/c.mov' }, { size: 101 }, { mtimeMs: 6 }, { ffmpeg: 'ffmpeg 10' }]) assert.notEqual(k, decisionKey({ ...base, ...change }))
+  assert.match(k, /^[0-9a-f]{32}$/)
+})
+
+test('清理：只刪超過 24 小時的 *.partial.mov 與 *.json.tmp，其他檔案不動', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-clean-'))
+  const old = Date.now() - 25 * 3600 * 1000
+  const make = (name, t) => { const f = path.join(dir, name); fs.writeFileSync(f, 'x'); fs.utimesSync(f, t / 1000, t / 1000); return f }
+  const oldPartial = make('k.1.a.partial.mov', old), oldTmp = make('k.1.b.json.tmp', old)
+  const newPartial = make('k.2.c.partial.mov', Date.now())
+  const oldMov = make('done.mov', old), oldJson = make('done.json', old), oldOther = make('notes.txt', old)
+  assert.equal(cleanLeftovers(dir), 2)
+  assert.equal(fs.existsSync(oldPartial), false)
+  assert.equal(fs.existsSync(oldTmp), false)
+  for (const f of [newPartial, oldMov, oldJson, oldOther]) assert.equal(fs.existsSync(f), true, path.basename(f))
+})
+
+// 判斷紀錄的整合測試（需要 FFmpeg）
+const cacheTest = (name, fn) => test(name, { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-dc-'))
+  const plain = fixture(dir, 'plain.mov')
+  await fn({ dir, plain, cache: path.join(dir, 'cache') })
+})
+cacheTest('第二次讀取沿用判斷，結果與第一次相同', async ({ plain, cache }) => {
+  const a = await route(plain, { cacheDir: cache })
+  assert.equal(a.decisionCached, false)
+  const b = await route(plain, { cacheDir: cache })
+  assert.equal(b.decisionCached, true)
+  assert.equal(b.mode, a.mode)
+  assert.equal(b.playPath, a.playPath)
+  assert.deepEqual(b.source, a.source)
+  assert.equal(b.reason, a.reason)
+  assert.ok(b.seconds <= a.seconds + 0.5)
+})
+
+cacheTest('損壞的判斷紀錄會被忽略並重新測速', async ({ plain, cache }) => {
+  await route(plain, { cacheDir: cache })
+  const rec = fs.readdirSync(cache).find(n => n.endsWith('.decision.json'))
+  fs.writeFileSync(path.join(cache, rec), '{ not json')
+  const r = await route(plain, { cacheDir: cache })
+  assert.equal(r.decisionCached, false)
+  assert.ok(['direct-hw', 'direct-sw', 'proxy'].includes(r.mode))
+})
+
+cacheTest('--fresh 略過紀錄重新測速；ROUTE_FORCE 等同的強制結果不寫入紀錄', async ({ plain, cache }) => {
+  await route(plain, { cacheDir: cache })
+  const fresh = await route(plain, { cacheDir: cache, fresh: true })
+  assert.equal(fresh.decisionCached, false)
+  const forcedDir = path.join(path.dirname(cache), 'forced')
+  const f = await route(plain, { cacheDir: forcedDir, force: 'proxy' })
+  assert.equal(f.mode, 'proxy')
+  assert.equal(f.decisionCached, false)
+  assert.deepEqual(fs.existsSync(forcedDir) ? fs.readdirSync(forcedDir).filter(n => n.endsWith('.decision.json')) : [], [])
+})
+
+cacheTest('代理檔被刪掉後，沿用判斷時會重建', async ({ plain, cache }) => {
+  const first = await route(plain, { cacheDir: cache })
+  // 把紀錄改成 proxy，讓這次必走代理檔路徑
+  const recName = fs.readdirSync(cache).find(n => n.endsWith('.decision.json'))
+  const rec = JSON.parse(fs.readFileSync(path.join(cache, recName), 'utf8'))
+  rec.decision = 'proxy'
+  fs.writeFileSync(path.join(cache, recName), JSON.stringify(rec))
+  const p1 = await route(plain, { cacheDir: cache })
+  assert.equal(p1.mode, 'proxy')
+  assert.equal(p1.decisionCached, true)
+  fs.rmSync(p1.playPath)
+  const p2 = await route(plain, { cacheDir: cache })
+  assert.equal(p2.mode, 'proxy')
+  assert.equal(p2.decisionCached, true)
+  assert.equal(p2.proxy.reused, false)
+  assert.equal(fs.existsSync(p2.playPath), true)
+  assert.ok(first.mode)
 })
