@@ -54,10 +54,12 @@ async function main() {
       r = { mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: { hw: null, sw: null }, seconds: 0, decodeWarning: false, decisionCached: false, reason: `內部錯誤（${code}）` }
     }
     const sp = r.speeds
-    const spText = `硬解 ${sp.hw ?? '—'}x / 軟解 ${sp.sw ?? '—'}x`
+    // 量兩次時一併列出兩次的結果（硬解 / 軟解）
+    const twice = r.runs ? `（兩次 硬 ${r.runs.map(x => x.hw ?? '—').join('/')} 軟 ${r.runs.map(x => x.sw ?? '—').join('/')}）` : ''
+    const spText = `硬解 ${sp.hw ?? '—'}x / 軟解 ${sp.sw ?? '—'}x${twice}`
     const proxyText = r.proxy ? `${r.proxy.path}${r.proxy.reused ? '（沿用快取）' : ''}` : '—'
     const mode = { 'direct-hw': '直接播放（硬解）', 'direct-sw': '直接播放（軟解）', proxy: '代理檔', fallback: '退回原檔', unsupported: '不支援' }[r.mode]
-    const tag = r.decisionCached ? '  沿用判斷' : ''
+    const tag = (r.decisionCached ? '  沿用判斷' : '') + (r.remeasured ? '  量兩次' : '')
     console.log(`${name}  ${mode}${tag}  ${r.reason}  ${spText}  耗時 ${r.seconds}s  代理檔：${proxyText}`)
     if (r.decodeWarning) console.log('  ⚠ 解碼時有警告輸出（影格數正確，檔案可能有損壞）')
     if (r.warning) console.log(`  ⚠ ${r.warning}`)
@@ -71,6 +73,8 @@ async function main() {
       proxy: r.proxy ? { file: path.basename(r.proxy.path), width: r.proxy.width, height: r.proxy.height, frames: r.proxy.frames, decodePath: r.proxy.decodePath, reused: r.proxy.reused } : null,
       decodeWarning: !!r.decodeWarning,
       decisionCached: !!r.decisionCached,
+      remeasured: !!r.remeasured,
+      runs: r.runs || null,
       warning: r.warning || null,
     })
   }

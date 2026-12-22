@@ -97,11 +97,15 @@ function runTool(cmd, args, onStdout) {
 // 執行檔是否存在，以及 ffmpeg 版本字串（判斷紀錄的快取鍵用）。每個行程只查一次，約幾十毫秒。
 let toolPromise = null
 function toolInfo() {
-  if (!toolPromise) toolPromise = (async () => {
-    for (const cmd of [FFMPEG, FFPROBE]) if ((await runTool(cmd, ['-version'])).missing) return { missing: true, version: null }
-    const v = await runTool(FFMPEG, ['-version'])
-    return { missing: false, version: (v.stdout.split('\n')[0] || '').trim() }
-  })()
+  if (!toolPromise) {
+    toolPromise = (async () => {
+      for (const cmd of [FFMPEG, FFPROBE]) if ((await runTool(cmd, ['-version'])).missing) return { missing: true, version: null }
+      const v = await runTool(FFMPEG, ['-version'])
+      return { missing: false, version: (v.stdout.split('\n')[0] || '').trim() }
+    })()
+    // 找不到執行檔的結果不留在記憶體裡，下次呼叫會重新檢查
+    toolPromise.then(r => { if (r.missing) toolPromise = null })
+  }
   return toolPromise
 }
 
@@ -163,8 +167,12 @@ function cacheKey({ real, size, mtimeMs, settings }) {
 }
 
 // 每次轉檔用唯一的暫存檔名（行程編號 + 隨機值），同一快取鍵的並行工作不會互相覆寫
+// 格式：<32 位十六進位鍵>.<行程編號>.<8 位十六進位>.<partial.mov 或 json.tmp>，清理只認這個格式
+function uniqueName(dir, key, ext) {
+  return path.join(dir, `${key}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.${ext}`)
+}
 function partialPath(cacheDir, key) {
-  return path.join(cacheDir, `${key}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.partial.mov`)
+  return uniqueName(cacheDir, key, 'partial.mov')
 }
 
 // 快取命中：代理檔與紀錄檔都在，且大小與紀錄相符
@@ -183,7 +191,7 @@ function rmQuiet(file) {
 }
 
 // 判斷紀錄：同一檔案（真實路徑、大小、修改時間）在相同規則與 ffmpeg 版本下，不必重新測速。
-const DECISION_VERSION = 1 // 判斷規則或測速方法改變時遞增
+const DECISION_VERSION = 2 // 判斷規則或測速方法改變時遞增（v2：代理檔判斷會量兩次）
 const DECISIONS = ['direct-hw', 'direct-sw', 'proxy']
 function decisionKey({ real, size, mtimeMs, ffmpeg }) {
   const thresholds = { HW_MIN_SPEED, SW_MIN_SPEED, BENCH_SECONDS, MIN_FRAME_SHARE }
@@ -194,12 +202,13 @@ function readDecision(dir, dkey) {
   try {
     const r = JSON.parse(fs.readFileSync(path.join(dir, dkey + '.decision.json'), 'utf8'))
     const ok = r && r.v === DECISION_VERSION && DECISIONS.includes(r.decision) && r.info && r.info.colour && r.speeds && typeof r.reason === 'string'
+      && (r.decision !== 'proxy' || (r.info.width > 0 && r.info.height > 0))
     return ok ? r : null
   } catch { return null }
 }
 // 先寫唯一暫存檔再改名（原子寫入）；寫不進去就不快取，不影響結果
 function writeDecision(dir, dkey, record) {
-  const tmp = path.join(dir, `${dkey}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.json.tmp`)
+  const tmp = uniqueName(dir, dkey, 'json.tmp')
   try {
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(tmp, JSON.stringify({ v: DECISION_VERSION, ...record }, null, 2))
@@ -213,7 +222,7 @@ function cleanLeftovers(dir, now = Date.now()) {
   try { names = fs.readdirSync(dir) } catch { return 0 }
   let n = 0
   for (const name of names) {
-    if (!/\.partial\.mov$|\.json\.tmp$/.test(name)) continue
+    if (!/^[0-9a-f]{32}\.\d+\.[0-9a-f]{8}\.(partial\.mov|json\.tmp)$/.test(name)) continue
     const f = path.join(dir, name)
     try {
       const st = fs.statSync(f)
@@ -265,7 +274,7 @@ async function buildAndStore(file, info, { platform, hwAllowed, cacheDir, key, o
     fs.renameSync(partial, mov)
     partials.delete(partial)
     const manifest = { frames: built.frames, decodePath: built.decodePath, width: built.W, height: built.H, sizeBytes: fs.statSync(mov).size, decodeWarning: built.decodeWarning }
-    const tmp = partial.replace(/\.partial\.mov$/, '.json.tmp')
+    const tmp = uniqueName(cacheDir, key, 'json.tmp')
     fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2))
     fs.renameSync(tmp, path.join(cacheDir, key + '.json'))
     onProgress({ stage: 'done' })
@@ -278,15 +287,28 @@ async function buildAndStore(file, info, { platform, hwAllowed, cacheDir, key, o
   }
 }
 
-// route(file, { cacheDir, onProgress, force, fresh })
+// 取兩次測速的最佳值：以速度較快、且成功的那次為準
+function bestOf(a, b) {
+  if (!a) return b
+  if (!b) return a
+  const oks = [a, b].filter(x => x.ok)
+  if (!oks.length) return a
+  return oks.reduce((x, y) => (y.speed > x.speed ? y : x))
+}
+const speedsOf = p => ({ hw: p.hw && p.hw.ok ? p.hw.speed : null, sw: p.sw && p.sw.ok ? p.sw.speed : null })
+
+// route(file, { cacheDir, onProgress, force, fresh, probeFn })
 // force: 'proxy' 時強制走代理檔路徑（測試用）；強制的結果不讀也不寫判斷紀錄。
 // fresh: 跳過判斷紀錄重新測速，結果仍寫入紀錄。
+// 第一次測速的結果若是 proxy，會再量一次，兩次取最佳值（記入 runs）。直接播放的判斷不量第二次。
+// probeFn 只供測試注入（預設為 probe）。
 async function route(file, opts = {}) {
   const onProgress = opts.onProgress || (() => {})
   const cacheDir = opts.cacheDir || defaultCacheDir()
+  const probeFn = opts.probeFn || probe
   const originalPath = path.resolve(file)
   const t0 = Date.now()
-  const done = r => ({ originalPath, decodeWarning: false, decisionCached: false, ...r, seconds: +((Date.now() - t0) / 1000).toFixed(2) })
+  const done = r => ({ originalPath, decodeWarning: false, decisionCached: false, remeasured: false, ...r, seconds: +((Date.now() - t0) / 1000).toFixed(2) })
   const none = { hw: null, sw: null }
 
   const tools = await toolInfo()
@@ -296,19 +318,30 @@ async function route(file, opts = {}) {
   const real = fs.realpathSync(originalPath)
   const dkey = decisionKey({ real, size: stat.size, mtimeMs: stat.mtimeMs, ffmpeg: tools.version })
 
-  let decision, reason, info, speeds, hwOk, decodeWarning, decisionCached = false
+  let decision, reason, info, speeds, hwOk, decodeWarning, runs = null, decisionCached = false, remeasured = false
   const rec = !opts.force && !opts.fresh ? readDecision(cacheDir, dkey) : null
   if (rec) {
     ({ decision, reason, info, speeds, hwOk, decodeWarning } = rec)
     decisionCached = true
+    runs = rec.runs || null
+    remeasured = !!runs
     onProgress({ stage: 'cached', file: path.basename(originalPath) })
   } else {
     onProgress({ stage: 'probe', file: path.basename(originalPath) })
-    const p = await probe(originalPath)
-    speeds = { hw: p.hw && p.hw.ok ? p.hw.speed : null, sw: p.sw && p.sw.ok ? p.sw.speed : null }
-    if (!p.ok) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds, reason: p.error })
-    const natural = decide({ hw: p.hw, sw: p.sw })
+    let p = await probeFn(originalPath)
+    if (!p.ok) return done({ mode: 'unsupported', playPath: null, source: null, proxy: null, speeds: none, reason: p.error })
+    let natural = decide({ hw: p.hw, sw: p.sw })
+    if (natural === 'proxy' && !opts.force) {
+      onProgress({ stage: 'remeasure', file: path.basename(originalPath) })
+      const p2 = await probeFn(originalPath)
+      if (p2.ok) {
+        runs = [speedsOf(p), speedsOf(p2)]
+        p = { ...p, hw: bestOf(p.hw, p2.hw), sw: bestOf(p.sw, p2.sw) }
+        natural = decide({ hw: p.hw, sw: p.sw })
+      }
+    }
     const naturalReason = explain(natural, { hw: p.hw, sw: p.sw })
+    speeds = speedsOf(p)
     if (natural === 'unsupported') return done({ mode: 'unsupported', playPath: null, source: p.info, proxy: null, speeds, reason: naturalReason })
     const forced = opts.force === 'proxy'
     decision = forced ? 'proxy' : natural
@@ -316,11 +349,12 @@ async function route(file, opts = {}) {
     info = p.info
     hwOk = !!(p.hw && p.hw.ok)
     decodeWarning = decision === 'direct-hw' ? !!p.hw.warning : decision === 'direct-sw' ? !!p.sw.warning : false
+    remeasured = !!runs
     // 只快取真實測得的結果；強制的結果不寫入。fallback 與 unsupported 不寫入（可能是暫時性的）
-    if (!forced) writeDecision(cacheDir, dkey, { decision, reason, info, speeds, hwOk, decodeWarning })
+    if (!forced) writeDecision(cacheDir, dkey, { decision, reason, info, speeds, hwOk, decodeWarning, runs })
   }
 
-  const base = { originalPath, source: info, speeds, reason, decisionCached }
+  const base = { originalPath, source: info, speeds, reason, decisionCached, remeasured, runs }
   if (decision !== 'proxy') return done({ ...base, mode: decision, playPath: originalPath, proxy: null, decodeWarning })
 
   // 代理檔路徑：快取在 cacheDir，絕不放在原檔旁邊。命中時只做有效性檢查，不再測速。
@@ -354,6 +388,6 @@ async function route(file, opts = {}) {
 }
 
 module.exports = {
-  decide, explain, probe, route, transcodeArgs, cacheKey, decisionKey, rotationOf, half, parseCount, hwFormat, partialPath,
+  decide, explain, probe, route, transcodeArgs, cacheKey, decisionKey, rotationOf, half, parseCount, hwFormat, partialPath, uniqueName,
   defaultCacheDir, toolInfo, cleanLeftovers, DECISION_VERSION, HW_MIN_SPEED, SW_MIN_SPEED,
 }

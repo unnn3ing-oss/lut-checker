@@ -164,7 +164,7 @@ const os = require('os'), fs = require('fs')
 const { spawnSync } = require('child_process')
 const FFMPEG = process.env.FFMPEG || 'ffmpeg', FFPROBE = process.env.FFPROBE || 'ffprobe'
 const HAVE_FFMPEG = !spawnSync(FFMPEG, ['-version']).error && !spawnSync(FFPROBE, ['-version']).error
-const { route, decisionKey, cleanLeftovers, DECISION_VERSION } = require('./route')
+const { route, probe: realProbe, decisionKey, cleanLeftovers, uniqueName, DECISION_VERSION } = require('./route')
 
 function fixture(dir, name, extra = []) {
   const out = path.join(dir, name)
@@ -229,13 +229,15 @@ test('清理：只刪超過 24 小時的 *.partial.mov 與 *.json.tmp，其他�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-clean-'))
   const old = Date.now() - 25 * 3600 * 1000
   const make = (name, t) => { const f = path.join(dir, name); fs.writeFileSync(f, 'x'); fs.utimesSync(f, t / 1000, t / 1000); return f }
-  const oldPartial = make('k.1.a.partial.mov', old), oldTmp = make('k.1.b.json.tmp', old)
-  const newPartial = make('k.2.c.partial.mov', Date.now())
-  const oldMov = make('done.mov', old), oldJson = make('done.json', old), oldOther = make('notes.txt', old)
+  const K = 'a'.repeat(32)
+  const oldPartial = make(`${K}.1.0a1b2c3d.partial.mov`, old), oldTmp = make(`${K}.1.0a1b2c3d.json.tmp`, old)
+  const newPartial = make(`${K}.2.0a1b2c3d.partial.mov`, Date.now())
+  const oldMov = make(`${K}.mov`, old), oldJson = make(`${K}.json`, old), oldDecision = make(`${K}.decision.json`, old)
+  const oldLookalike = make('notes.partial.mov', old), oldOther = make('notes.txt', old)
   assert.equal(cleanLeftovers(dir), 2)
   assert.equal(fs.existsSync(oldPartial), false)
   assert.equal(fs.existsSync(oldTmp), false)
-  for (const f of [newPartial, oldMov, oldJson, oldOther]) assert.equal(fs.existsSync(f), true, path.basename(f))
+  for (const f of [newPartial, oldMov, oldJson, oldDecision, oldLookalike, oldOther]) assert.equal(fs.existsSync(f), true, path.basename(f))
 })
 
 // 判斷紀錄的整合測試（需要 FFmpeg）
@@ -293,4 +295,92 @@ cacheTest('代理檔被刪掉後，沿用判斷時會重建', async ({ plain, ca
   assert.equal(p2.proxy.reused, false)
   assert.equal(fs.existsSync(p2.playPath), true)
   assert.ok(first.mode)
+})
+
+test('暫存檔名格式符合清理規則', () => {
+  const re = /^[0-9a-f]{32}\.\d+\.[0-9a-f]{8}\.(partial\.mov|json\.tmp)$/
+  const key = 'f'.repeat(32)
+  assert.match(path.basename(partialPath('/c', key)), re)
+  assert.match(path.basename(uniqueName('/c', key, 'json.tmp')), re)
+})
+
+// 第二次測速的整合測試（注入 probeFn，第一次慢、第二次正常）
+// 每次呼叫回傳真實的串流資訊，軟解速度依序取 first、second（之後都用 second）
+const fakeProbe = (first, second) => {
+  let n = 0
+  return async f => {
+    const real = await realProbe(f)
+    n++
+    const sw = n === 1 ? first : second
+    return { ...real, hw: null, sw: { ok: true, warning: false, frames: 10, expected: 10, speed: sw } }
+  }
+}
+test('第一次測速慢（proxy）、第二次正常：量兩次後判定直接播放', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-two-'))
+  const plain = fixture(dir, 'plain.mov')
+  let calls = 0
+  const inner = fakeProbe(1.0, 3.0)
+  const probeFn = async f => { calls++; return inner(f) }
+  const r = await route(plain, { cacheDir: path.join(dir, 'cache'), probeFn })
+  assert.equal(calls, 2)
+  assert.equal(r.mode, 'direct-sw')
+  assert.equal(r.remeasured, true)
+  assert.equal(r.speeds.sw, 3)
+  const rec = JSON.parse(fs.readFileSync(path.join(dir, 'cache', fs.readdirSync(path.join(dir, 'cache')).find(n => n.endsWith('.decision.json'))), 'utf8'))
+  assert.deepEqual(rec.runs, [{ hw: null, sw: 1 }, { hw: null, sw: 3 }])
+  assert.equal(rec.v, 2)
+})
+
+test('兩次都慢：仍判定代理檔，並記錄兩次結果', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-two-slow-'))
+  const plain = fixture(dir, 'plain.mov')
+  let calls = 0
+  const inner = fakeProbe(1.0, 1.2)
+  const probeFn = async f => { calls++; return inner(f) }
+  const r = await route(plain, { cacheDir: path.join(dir, 'cache'), probeFn })
+  assert.equal(calls, 2)
+  assert.equal(r.mode, 'proxy')
+  assert.equal(r.remeasured, true)
+  assert.equal(r.speeds.sw, 1.2)
+})
+
+test('直接播放的判斷不量第二次', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-one-'))
+  const plain = fixture(dir, 'plain.mov')
+  let calls = 0
+  const inner = fakeProbe(3.0, 3.0)
+  const probeFn = async f => { calls++; return inner(f) }
+  const r = await route(plain, { cacheDir: path.join(dir, 'cache'), probeFn })
+  assert.equal(calls, 1)
+  assert.equal(r.mode, 'direct-sw')
+  assert.equal(r.remeasured, false)
+})
+
+test('量兩次得到的代理檔判定：既有的代理檔仍被沿用，不重新轉檔', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-reuse-'))
+  const plain = fixture(dir, 'plain.mov')
+  const cache = path.join(dir, 'cache')
+  const probeFn = fakeProbe(1.0, 1.2)
+  const a = await route(plain, { cacheDir: cache, probeFn })
+  assert.equal(a.mode, 'proxy')
+  assert.equal(a.proxy.reused, false)
+  const b = await route(plain, { cacheDir: cache })
+  assert.equal(b.decisionCached, true)
+  assert.equal(b.mode, 'proxy')
+  assert.equal(b.proxy.reused, true)
+  assert.equal(b.playPath, a.playPath)
+})
+
+test('寬或高為 0 的代理檔紀錄視為無效，重新判斷', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'route-zero-'))
+  const plain = fixture(dir, 'plain.mov')
+  const cache = path.join(dir, 'cache')
+  await route(plain, { cacheDir: cache })
+  const name = fs.readdirSync(cache).find(n => n.endsWith('.decision.json'))
+  const rec = JSON.parse(fs.readFileSync(path.join(cache, name), 'utf8'))
+  rec.decision = 'proxy'
+  rec.info.width = 0
+  fs.writeFileSync(path.join(cache, name), JSON.stringify(rec))
+  const r = await route(plain, { cacheDir: cache })
+  assert.equal(r.decisionCached, false)
 })
