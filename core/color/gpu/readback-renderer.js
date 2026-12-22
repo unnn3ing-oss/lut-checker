@@ -54,7 +54,7 @@ async function main() {
     const g = chain.grade
     const codes = c.codes.flat()
     const src = Float32Array.from(codes, v => R.decode(v, 10, 'full'))
-    const opts = { exposureStops: g.exposure_stops, temperature: g.temperature, tint: g.tint, cdl: g.cdl }
+    const opts = { exposureStops: g.exposure_stops, asShotK: g.asShotK, targetK: g.targetK, tint: g.tint, cdl: g.cdl }
     const out = await G.run(device, shader, textures, G.pack({ input, bits: 10, range: 'full', codes }, opts), src)
     cases.push(summarize(`${input} grade + ACES 2.0 vs OCIO`, out, c.display_aces2_sdr.flat(), c.codes.length))
   }
@@ -65,7 +65,7 @@ async function main() {
     const g = chain.grade
     const codes = c.codes.flat()
     const src = Float32Array.from(codes, v => R.decode(v, 8, 'full'))
-    const opts = { exposureStops: g.exposure_stops, temperature: g.temperature, tint: g.tint, cdl: g.cdl }
+    const opts = { exposureStops: g.exposure_stops, asShotK: g.asShotK, targetK: g.targetK, tint: g.tint, cdl: g.cdl }
     const out = await G.run(device, shader, textures, G.pack({ input: 'rec709', bits: 8, range: 'full', codes }, opts), src)
     cases.push(summarize('rec709 display-referred grade vs OCIO', out, c.display.flat(), c.codes.length))
   }
@@ -77,7 +77,7 @@ async function main() {
     const codes = []
     for (let i = 0; i < 300; i++) codes.push(60 + (i * 37) % 900, 100 + (i * 53) % 900, 200 + (i * 91) % 800)
     const cpuOpts = {
-      exposureStops: 0.3, temperature: -20, tint: 10,
+      exposureStops: 0.3, asShotK: 5500, targetK: 4200, tint: 10,
       luts: [
         { cls: LUT.CLASS.SCENE, lut, space: 'acescct' },
         { cls: LUT.CLASS.OUTPUT, lut, space: 'slog3-sgamut3cine' },

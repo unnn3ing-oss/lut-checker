@@ -135,12 +135,12 @@ test('exposure is linear and zero stops is exact identity', () => {
 })
 
 test('white balance zero is exact identity', () => {
-  assert.deepEqual(GRADE.wbMatrix(0, 0), M.identity3())
+  assert.deepEqual(GRADE.wbMatrix(5500, 5500, 0), M.identity3())
 })
 
 test('white balance matches the independent Python implementation', () => {
   const chain = ref('chain.json')
-  const got = GRADE.wbMatrix(chain.grade.temperature, chain.grade.tint)
+  const got = GRADE.wbMatrix(chain.grade.asShotK, chain.grade.targetK, chain.grade.tint)
   assert.ok(maxAbs(got, chain.wb_matrix.flat()) <= 1e-9, `max ${maxAbs(got, chain.wb_matrix.flat())}`)
 })
 
@@ -195,7 +195,7 @@ test('LUT domain is applied before sampling and out-of-domain input is reported'
 test('Rec.709 display-referred zero adjust round-trips 8-bit full-range codes exactly', () => {
   const codes = []
   for (let c = 0; c < 256; c++) codes.push(c, 255 - c, 128)
-  const out = PIPE.renderCpu({ input: 'rec709', bits: 8, range: 'full', codes }, { exposureStops: 0, temperature: 0, tint: 0 })
+  const out = PIPE.renderCpu({ input: 'rec709', bits: 8, range: 'full', codes }, { exposureStops: 0, asShotK: 5500, targetK: 5500, tint: 0 })
   assert.equal(out.codes.length, codes.length)
   for (let i = 0; i < codes.length; i++) {
     assert.ok(Math.abs(out.codes[i] - codes[i]) <= 1, `code ${codes[i]} -> ${out.codes[i]}`)
@@ -205,7 +205,7 @@ test('Rec.709 display-referred zero adjust round-trips 8-bit full-range codes ex
 test('Rec.709 zero adjust with 10-bit limited range round-trips within one code', () => {
   const codes = []
   for (let c = 64; c <= 940; c += 3) codes.push(c, c, c)
-  const out = PIPE.renderCpu({ input: 'rec709', bits: 10, range: 'limited', codes }, { exposureStops: 0, temperature: 0, tint: 0 })
+  const out = PIPE.renderCpu({ input: 'rec709', bits: 10, range: 'limited', codes }, { exposureStops: 0, asShotK: 5500, targetK: 5500, tint: 0 })
   for (let i = 0; i < codes.length; i++) assert.ok(Math.abs(out.codes[i] - codes[i]) <= 1, `${codes[i]} -> ${out.codes[i]}`)
 })
 
@@ -215,7 +215,7 @@ test('S-Log3 grade (S-Gamut3.Cine) matches the OCIO chain reference before the v
   const c = chain.cases[0]
   const r = PIPE.renderCpu(
     { input: 'slog3-cine', bits: 10, range: 'full', codes: c.codes.flat() },
-    { exposureStops: g.exposure_stops, temperature: g.temperature, tint: g.tint, cdl: g.cdl, returnAcesCg: true }
+    { exposureStops: g.exposure_stops, asShotK: g.asShotK, targetK: g.targetK, tint: g.tint, cdl: g.cdl, returnAcesCg: true }
   )
   const want = c.acescg_after_grade.flat()
   for (let i = 0; i < want.length; i++) {
@@ -273,16 +273,24 @@ test('LUT classes are checked', () => {
 // ---------- direction of tint, checked without the formula under test ----------
 test('positive tint makes neutral grey magenta (green lower than red and blue); negative makes it green', () => {
   const grey = [0.18, 0.18, 0.18]
-  const pos = M.apply(GRADE.wbMatrix(0, 60), grey)
+  const pos = M.apply(GRADE.wbMatrix(5500, 5500, 60), grey)
   assert.ok(pos[1] < pos[0] && pos[1] < pos[2], 'tint +60: ' + pos)
-  const neg = M.apply(GRADE.wbMatrix(0, -60), grey)
+  const neg = M.apply(GRADE.wbMatrix(5500, 5500, -60), grey)
   assert.ok(neg[1] > neg[0] && neg[1] > neg[2], 'tint -60: ' + neg)
 })
 
-test('positive temperature warms (red up, blue down) on neutral grey', () => {
+test('targetK above asShotK warms the image, below cools it (neutral grey, red vs blue)', () => {
   const grey = [0.18, 0.18, 0.18]
-  const warm = M.apply(GRADE.wbMatrix(60, 0), grey)
+  const warm = M.apply(GRADE.wbMatrix(5500, 7500, 0), grey)
   assert.ok(warm[0] > warm[2], 'warm: ' + warm)
+  const cool = M.apply(GRADE.wbMatrix(5500, 3500, 0), grey)
+  assert.ok(cool[0] < cool[2], 'cool: ' + cool)
+})
+
+test('white balance K inputs are validated to 2000..12000', () => {
+  assert.throws(() => GRADE.wbMatrix(1500, 5500, 0))
+  assert.throws(() => GRADE.wbMatrix(5500, 13000, 0))
+  assert.doesNotThrow(() => GRADE.wbMatrix(2000, 12000, 0))
 })
 
 test('the Duv offset moves up in v for positive values (greener)', () => {
@@ -364,7 +372,9 @@ test('CPU and GPU packing reject the same settings with the same messages', () =
     [ok, { luts: [{ cls: LUT.CLASS.OUTPUT, lut }] }],
     [ok, { luts: [{ cls: LUT.CLASS.SCENE, lut, space: 'acescct' }, { cls: LUT.CLASS.SCENE, lut, space: 'acescct' }] }],
     [ok, { cdl: { slope: [1, 1, 1], offset: [0, 0, 0], power: [0, 1, 1], sat: 1 } }],
-    [ok, { temperature: NaN }],
+    [ok, { tint: NaN }],
+    [ok, { asShotK: 1500 }],
+    [ok, { targetK: 13000 }],
   ]
   for (const [input, opts] of cases) {
     let a = null, b = null

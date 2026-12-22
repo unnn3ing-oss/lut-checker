@@ -34,7 +34,7 @@ function pack(input, opts = {}) {
   const gamut = v.spec.gamut
   putMat(f, W.to_aces, CS.toAcesCg(gamut))
   putMat(f, W.from_aces709, CS.fromAcesCg('rec709'))
-  putMat(f, W.wb, GRADE.wbMatrix(v.temperature, v.tint))
+  putMat(f, W.wb, GRADE.wbMatrix(v.asShotK, v.targetK, v.tint))
   putMat(f, W.scene_to, IDENTITY)
   putMat(f, W.scene_from, IDENTITY)
   putMat(f, W.out_from, IDENTITY)

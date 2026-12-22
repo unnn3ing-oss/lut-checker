@@ -2,6 +2,7 @@
 // One validation for the CPU reference and the GPU host (gpu/gpu.js pack). Both throw the same
 // messages for the same bad settings, so a rejection on one side is a rejection on the other.
 const LUT = require('./lut')
+const { WB_MIN_K, WB_MAX_K } = require('./grade')
 
 const INPUTS = {
   'slog3-cine': { kind: 'slog3', gamut: 'sgamut3cine' },
@@ -43,8 +44,12 @@ function validate(input, opts = {}) {
     return v
   }
   const exposureStops = num('exposureStops', opts.exposureStops, 0)
-  const temperature = num('temperature', opts.temperature, 0)
+  const asShotK = num('asShotK', opts.asShotK, 5500)
+  const targetK = num('targetK', opts.targetK, asShotK)
   const tint = num('tint', opts.tint, 0)
+  for (const [name, k] of [['asShotK', asShotK], ['targetK', targetK]]) {
+    if (k < WB_MIN_K || k > WB_MAX_K) fail(name + ' must be between ' + WB_MIN_K + ' and ' + WB_MAX_K + ' K')
+  }
   const cdl = opts.cdl || { slope: [1, 1, 1], offset: [0, 0, 0], power: [1, 1, 1], sat: 1 }
   for (const k of ['slope', 'offset', 'power']) {
     if (!Array.isArray(cdl[k]) || cdl[k].length !== 3 || !cdl[k].every(isNum)) fail(`cdl.${k} must be 3 finite numbers`)
@@ -78,7 +83,7 @@ function validate(input, opts = {}) {
     if (opts.outRange !== 'full' && opts.outRange !== 'limited') fail('output range must be "full" or "limited"')
     outRange = opts.outRange
   }
-  return { spec, bits, range, outBits, outRange, exposureStops, temperature, tint, cdl, luts, n: codes.length / 3 }
+  return { spec, bits, range, outBits, outRange, exposureStops, asShotK, targetK, tint, cdl, luts, n: codes.length / 3 }
 }
 
 module.exports = { validate, INPUTS, LUT_SPACES }

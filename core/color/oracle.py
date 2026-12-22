@@ -148,13 +148,13 @@ def rgb_to_xyz(prims, white):
     return P * S
 
 
-def wb_matrix_acescg(temperature, tint):
-    """Chromatic adaptation in ACEScg. Scene illuminant = planckian(6500*2^(t/100)) with duv 0.0005*tint.
-    Adapt it to the neutral (6500 K, duv 0). Zero/zero is exactly the identity."""
-    if temperature == 0 and tint == 0:
+def wb_matrix_acescg(as_shot_k, target_k, tint):
+    """White balance in ACEScg (CAT02). Source white = planckian(target_k, duv 0.0005*tint),
+    destination white = planckian(as_shot_k, duv 0). Equal K and zero tint is exactly the identity."""
+    if target_k == as_shot_k and tint == 0:
         return np.eye(3)
-    src = planck_duv_xy(6500 * 2 ** (temperature / 100), 0.0005 * tint)
-    dst = planck_duv_xy(6500, 0.0)
+    src = planck_duv_xy(target_k, 0.0005 * tint)
+    dst = planck_duv_xy(as_shot_k, 0.0)
     ap1 = rgb_to_xyz(AP1_PRIMARIES, AP1_WHITE)
     return np.linalg.inv(ap1) @ cat02(src, dst) @ ap1
 
@@ -173,9 +173,9 @@ def view_acescg_to_display(acescg):
 
 def chain():
     codes = RNG.integers(0, 1024, size=(400, 3))
-    grade = {'exposure_stops': 0.5, 'temperature': 40.0, 'tint': -15.0,
+    grade = {'exposure_stops': 0.5, 'asShotK': 5500.0, 'targetK': 6200.0, 'tint': -15.0,
              'cdl': {'slope': [1.05, 0.98, 1.0], 'offset': [0.01, 0.0, -0.005], 'power': [0.95, 1.0, 1.02], 'sat': 0.9}}
-    W = wb_matrix_acescg(grade['temperature'], grade['tint'])
+    W = wb_matrix_acescg(grade['asShotK'], grade['targetK'], grade['tint'])
     cdl = grade['cdl']
     out = {'grade': grade, 'cases': []}
     for name, space in [('cine', 'S-Log3 S-Gamut3.Cine'), ('s3', 'S-Log3 S-Gamut3')]:

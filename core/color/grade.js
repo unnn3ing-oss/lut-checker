@@ -35,12 +35,21 @@ function planckDuvXy(T, duv) {
   return [3 * uu / d, 2 * vv / d]
 }
 
-// Scene illuminant is planckian(6500 * 2^(temperature/100)) with duv = 0.0005 * tint.
-// It is adapted to the neutral (6500 K, duv 0) in ACEScg with CAT02. Zero and zero is exact identity.
-function wbMatrix(temperature, tint) {
-  if (temperature === 0 && tint === 0) return M.identity3()
-  const src = planckDuvXy(6500 * Math.pow(2, temperature / 100), 0.0005 * tint)
-  const dst = planckDuvXy(6500, 0)
+// White balance in ACEScg, CAT02. asShotK is the illuminant the neutral was shot under (default 5500);
+// targetK is the illuminant the image is corrected to look like under (default = asShotK).
+// Source white = planckian(targetK) with duv = 0.0005 * tint; destination white = planckian(asShotK).
+// Neutrals are assumed to be targetK-colored, so targetK > asShotK maps them toward the warmer
+// asShotK white (warmer image); positive tint is greener illuminant, so the image goes magenta.
+// targetK == asShotK and tint 0 is exact identity.
+const WB_MIN_K = 2000
+const WB_MAX_K = 12000
+function wbMatrix(asShotK = 5500, targetK = asShotK, tint = 0) {
+  for (const [name, k] of [['asShotK', asShotK], ['targetK', targetK]]) {
+    if (!(k >= WB_MIN_K && k <= WB_MAX_K)) throw Error(name + ' must be between ' + WB_MIN_K + ' and ' + WB_MAX_K + ' K')
+  }
+  if (targetK === asShotK && tint === 0) return M.identity3()
+  const src = planckDuvXy(targetK, 0.0005 * tint)
+  const dst = planckDuvXy(asShotK, 0)
   const ap1 = CS.AP1_TO_XYZ
   return M.mul3(CS.XYZ_TO_AP1, M.mul3(CS.chromaticAdapt(src, dst, 'cat02'), ap1))
 }
@@ -58,4 +67,4 @@ function cdl(rgb, p) {
   return sop.map(v => luma + p.sat * (v - luma))
 }
 
-module.exports = { exposureGain, wbMatrix, cdl, NEUTRAL_CDL, planckXy, planckDuvXy }
+module.exports = { WB_MIN_K, WB_MAX_K, exposureGain, wbMatrix, cdl, NEUTRAL_CDL, planckXy, planckDuvXy }
