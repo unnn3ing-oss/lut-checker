@@ -34,6 +34,8 @@ const S = {
   gpu: { ok: false, message: '', api: null }, // WebGPU 繪製（影片）；不可用時只顯示靜態畫格
   port: null, // 與主程序的播放通道（MessagePort）
   loop: false, // 循環播放（全域設定）
+  raw: false, // 按住看原始（調色暫時關閉）
+  tab: 'grade', // 右側面板：資訊或調色
   pos: new Map(), // 素材 id -> 目前張數（切換素材後保留）
   media: new Map(), // 素材 id -> { total, fps, width, height }，來自播放通道
   still: { key: '' }, // 目前 GPU 畫格對應的位置鍵，避免重複請求
@@ -236,7 +238,7 @@ function errBox (text) {
   return '<div class="warnbox" role="alert"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg><span>' + esc(text) + '</span></div>';
 }
 function renderInspector () {
-  const it = sel(), box = $('#insp');
+  const it = sel(), box = $('#pInfo');
   const errHtml = S.error ? '<section class="sec">' + errBox(S.error) + '</section>' : '';
   if (!it) {
     box.innerHTML = errHtml + '<div class="ins-empty"><p class="h2">尚未選取素材</p><p class="muted">匯入素材後，這裡會顯示判斷原因、預覽來源與色彩資訊。</p></div>';
@@ -446,6 +448,7 @@ function renderAll () {
   const pname = panel ? panel.dataset.panel : null;
   const k = a && a !== document.body ? keyOf(a) : null;
   renderList(); renderHeader(); renderInspector(); renderViewer(); renderTransport(); renderFooter(); renderEmpty();
+  loadGrade(); renderGradePanel();
   applyBars();
   if (!k) return;
   const root = pname ? document.querySelector('[data-panel="' + pname + '"]') : null;
@@ -662,7 +665,8 @@ function tick (now) {
 function presentStream (f) {
   const P = S.play;
   S.gpu.api.upload(f.buf, P.width, P.height);
-  S.gpu.api.present();
+  S.gpu.frameId = P.item;
+  presentFrame();
   P.shown = f.abs;
   S.pos.set(String(P.item), f.abs);
   ackFrame(f.run);
@@ -699,7 +703,8 @@ function onPlayMsg (m) {
       if (m.run !== P.run) { ackFrame(m.run); return; } // 過期的影格：只確認，不顯示
       if (P.mode === 'still') {
         S.gpu.api.upload(m.buf, P.width, P.height);
-        S.gpu.api.present();
+        S.gpu.frameId = P.item;
+        presentFrame();
         P.shown = m.abs;
         S.pos.set(String(P.item), m.abs);
         ackFrame(m.run);
@@ -867,6 +872,331 @@ function transportKey (e) {
   });
 })();
 
+/* 調色（右側面板）：設定由主程序保存與計算；這裡只送出變更、套用回傳的 GPU 參數並更新顯示。
+   面板的控制項是靜態的，數值只在沒有焦點時更新，拖曳時不會被重建。 */
+const GP = {
+  exp: { min: -5, max: 5, step: 0.1, dec: 1, def: 0, label: '曝光', fmt: v => (v > 0 ? '+' : '') + v.toFixed(1) },
+  k: { min: 2000, max: 12000, step: 50, dec: 0, label: '色溫', fmt: v => v + 'K' },
+  tint: { min: -100, max: 100, step: 1, dec: 0, def: 0, label: '色調', fmt: v => (v > 0 ? '+' : '') + v },
+};
+const INPUT_NAME = { 'slog3-cine': 'S-Log3/S-Gamut3.Cine', 'slog3-s3': 'S-Log3/S-Gamut3', rec709: 'Rec.709' };
+const LUT_CLS_NAME = { scene: '場景型', output: '輸出型', display: '顯示域' };
+const LUT_SPACE_NAME = { acescct: 'ACEScct', 'slog3-sgamut3cine': 'S-Log3 S-Gamut3.Cine', 'slog3-sgamut3': 'S-Log3 S-Gamut3', display: '顯示值' };
+const SUGGEST_TEXT = '建議：S-Log3/S-Gamut3.Cine（僅供參考，需由你確認）';
+// 調色狀態：g 為主程序回傳的設定；grading 表示目前畫面是否套用調色（已確認且參數可用）
+const GR = { id: null, g: null, canUndo: false, grading: false, err: '', errKind: '', msg: '', tone: '', dragging: {}, dragCp: {}, seq: 0, busy: false, queue: null };
+
+const haveKey = () => (S.gpu.api ? S.gpu.api.lutKey() : null);
+const dirtyGrade = g => !!g && (g.exp !== 0 || g.k !== g.shot || g.tint !== 0 || !!g.lut);
+const isCur = id => !!GR.id && sameId(GR.id, id);
+const gradeCurrent = it => !!it && isCur(it.id);
+// GPU 上的畫格屬於哪一個素材：只有屬於目前素材的畫格才套用調色
+const frameOwned = it => !!it && S.gpu.frameId != null && sameId(S.gpu.frameId, it.id);
+
+// 畫面上的調色只看目前素材：已確認、參數可用、畫格屬於這個素材，且沒有按住看原始。
+function presentFrame () {
+  if (!S.gpu.api) return;
+  const it = sel();
+  S.gpu.api.present({ grade: !!(GR.grading && gradeCurrent(it) && frameOwned(it) && !S.raw) });
+}
+
+function gradeLockReason () {
+  const it = sel();
+  if (!it) return '尚未選取素材';
+  if (it.state === 'photo') return '照片調色尚未支援';
+  if (it.state === 'unsupported') return '無法播放的檔案不能調色';
+  if (isJudging(it) || !it.source) return '判斷完成後才能調色';
+  if (!S.gpu.ok) return S.gpu.message || '此環境沒有 WebGPU，無法調色';
+  if (!gradeCurrent(it) || !GR.g) return '正在讀取調色設定…';
+  return '';
+}
+
+// 送出一個調色請求。每次請求有序號：只有最新的回覆會更新面板與參數；過期的回覆只把 LUT 資料交給 GPU。
+function send (id, kind, fn) {
+  const seq = ++GR.seq;
+  return fn().then(view => receive(id, kind, seq, view)).catch(err => {
+    if (seq !== GR.seq || !isCur(id)) return;
+    GR.err = errText(err); GR.errKind = kind; announce(GR.err); renderGradePanel();
+  });
+}
+
+function receive (id, kind, seq, view) {
+  const gpu = S.gpu.api, gp = view.gpu || {};
+  if (seq !== GR.seq || !isCur(id)) {
+    if (gpu && gp.luts) gpu.setGrade({ params: null, luts: gp.luts, lutKey: gp.lutKey });
+    return;
+  }
+  // GPU 上的 LUT 與主程序不同，又沒有附上資料：要求完整資料後再套用（主程序會附上 LUT，不會無限重試）
+  if (gpu && !gp.luts && gp.lutKey !== 'none' && gp.lutKey !== gpu.lutKey()) {
+    return send(id, kind, () => api.gradeGet(id, null));
+  }
+  if (gpu) gpu.setGrade({ params: gp.params || null, luts: gp.luts || null, lutKey: gp.lutKey });
+  GR.g = view.grade;
+  GR.canUndo = !!view.canUndo;
+  GR.err = gp.error || '';
+  GR.errKind = GR.err ? 'grade' : '';
+  GR.grading = !!gp.params && !gp.error && view.grade.confirmed;
+  presentFrame();
+  renderGradePanel();
+}
+
+const gradeCall = (id, kind, fn) => send(id, kind, fn);
+
+// 面板的設定變更：同一時間只送出一個請求；送出中的新值會合併成最後一筆（例如拖曳時只保留最新的數值）。
+function gSet (patch, checkpoint, kind = 'grade') {
+  const id = GR.id;
+  if (!id || !GR.g || gradeLockReason()) return;
+  GR.msg = ''; GR.tone = '';
+  if (GR.busy) {
+    const q = GR.queue && sameId(GR.queue.id, id) ? GR.queue : { id, patch: {}, checkpoint: false, kind };
+    Object.assign(q.patch, patch);
+    q.checkpoint = q.checkpoint || !!checkpoint;
+    GR.queue = q;
+    return;
+  }
+  GR.busy = true;
+  return send(id, kind, () => api.gradeSet(id, patch, { checkpoint: !!checkpoint, haveKey: haveKey() })).finally(pump);
+}
+function pump () {
+  GR.busy = false;
+  const q = GR.queue;
+  GR.queue = null;
+  if (q && isCur(q.id)) gSet(q.patch, q.checkpoint, q.kind);
+}
+function gradeMsg (text, tone) { GR.msg = text; GR.tone = tone || ''; GR.err = ''; GR.errKind = ''; renderGradePanel(); }
+
+// 切換素材時讀取該素材的設定（讀取完成前不套用調色）
+function loadGrade () {
+  const it = sel();
+  if (!it || gradeCurrent(it)) return;
+  // 沒有 GPU 或照片：不讀取設定（GPU 就緒後會再讀）
+  if (!S.gpu.ok || it.state === 'photo') { GR.id = null; GR.g = null; GR.grading = false; GR.busy = false; GR.queue = null; return; }
+  GR.id = it.id; GR.g = null; GR.canUndo = false; GR.grading = false; GR.err = ''; GR.errKind = ''; GR.msg = ''; GR.tone = '';
+  GR.busy = false; GR.queue = null; GR.dragging = {}; GR.dragCp = {};
+  send(it.id, 'grade', () => api.gradeGet(it.id, haveKey()));
+}
+
+function renderTabs () {
+  $('#tabInfo').setAttribute('aria-pressed', String(S.tab === 'info'));
+  $('#tabGrade').setAttribute('aria-pressed', String(S.tab === 'grade'));
+  $('#pInfo').hidden = S.tab !== 'info';
+  $('#pGrade').hidden = S.tab !== 'grade';
+}
+
+function renderGradePanel () {
+  renderTabs();
+  const it = sel(), g = GR.g, lock = gradeLockReason(), dis = !!lock;
+  const ready = !lock && !!g;
+  const msgEl = $('#gMsg');
+  let text = '', tone = '';
+  if (lock) { text = lock; tone = 'warn'; }
+  else if (GR.err && GR.errKind === 'grade') { text = GR.err; tone = 'warn'; }
+  else if (GR.msg) { text = GR.msg; tone = GR.tone; }
+  else if (g && g.mediaNote) { text = g.mediaNote; tone = 'warn'; }
+  else if (g && !g.confirmed) { text = '尚未確認輸入色彩空間，目前不套用調色。'; tone = 'warn'; }
+  msgEl.textContent = text;
+  msgEl.className = 'gmsg' + (tone ? ' ' + tone : '');
+  // 輸入色彩空間
+  const confirmed = !!(g && g.confirmed);
+  $('#inDot').className = 'dot ' + (confirmed ? '' : 'warn');
+  $('#inStatus').textContent = !g ? '—' : confirmed ? '已確認：' + INPUT_NAME[g.input] : '未確認，目前為暫定設定';
+  $('#inSuggest').textContent = SUGGEST_TEXT;
+  $$('input[name=inSp]').forEach(r => { r.checked = !!g && r.value === g.input; r.disabled = !ready; });
+  const btn = $('#btnConfirm');
+  btn.disabled = !ready || confirmed;
+  btn.textContent = confirmed ? '已確認' : '確認輸入色彩空間';
+  btn.className = 'btn ' + (confirmed ? 'btn--out' : 'btn--pri');
+  // 基本調整
+  $('#n-shot').disabled = !ready;
+  if (document.activeElement !== $('#n-shot')) $('#n-shot').value = g ? g.shot : '';
+  for (const k of ['exp', 'k', 'tint']) {
+    const p = GP[k], v = g ? g[k] : p.def || 0;
+    $('#s-' + k).disabled = !ready;
+    $('#n-' + k).disabled = !ready;
+    // 滑桿：只有指標拖曳中才不覆寫（鍵盤、復原、重設都會同步）；數字欄：正在輸入時不覆寫
+    if (!GR.dragging[k]) $('#s-' + k).value = v;
+    if (document.activeElement !== $('#n-' + k)) $('#n-' + k).value = g ? v.toFixed(p.dec) : '';
+    const rb = document.querySelector('[data-greset="' + k + '"]');
+    rb.disabled = !ready || (k === 'k' ? g.k === g.shot : v === p.def);
+  }
+  // 3D LUT
+  const l = g && g.lut;
+  $('#btnLoad').disabled = !ready;
+  $('#btnLoad').textContent = l ? '更換 .cube' : '載入 .cube';
+  $('#lutBox').hidden = !l;
+  const lutErr = $('#lutErr');
+  const showErr = GR.errKind === 'lut' && GR.err;
+  lutErr.hidden = !showErr;
+  lutErr.textContent = showErr ? GR.err : '';
+  if (l) {
+    $('#lutName').textContent = l.name;
+    $('#lutSize').textContent = l.grid + ' × ' + l.grid + ' × ' + l.grid;
+    $$('input[name=lutCls]').forEach(r => {
+      r.checked = r.value === l.cls;
+      r.disabled = !ready || (r.value === 'output' && g.input === 'rec709');
+      r.closest('.opt').classList.toggle('is-dis', r.disabled);
+    });
+    const sp = l.cls && l.cls !== 'display';
+    $('#lutSpaceBox').hidden = !sp;
+    $('#lutDisplayNote').hidden = l.cls !== 'display';
+    $$('input[name=lutSpace]').forEach(r => { r.checked = r.value === l.space; r.disabled = !ready; });
+    const w = $('#lutWarn');
+    if (g.lutNote) { w.textContent = g.lutNote; w.className = 'hint warn'; }
+    else if (!l.cls) { w.textContent = '尚未選擇類型，LUT 不會套用。'; w.className = 'hint warn'; }
+    else if (!l.space) { w.textContent = '請選擇這個 LUT 的輸入色彩空間，才會套用。'; w.className = 'hint warn'; }
+    else { w.textContent = '已套用：' + LUT_CLS_NAME[l.cls] + '，輸入為 ' + LUT_SPACE_NAME[l.space] + '。'; w.className = 'hint'; }
+  }
+  $('#btnRemoveLut').disabled = !ready || !l;
+  // 輸出
+  let out = '未套用（待確認輸入色彩空間）', note = '確認輸入色彩空間後才會套用調色。';
+  if (g && g.confirmed) {
+    if (g.input === 'rec709') { out = '不做色調映射'; note = '來源已是 Rec.709，不再做色調映射。'; }
+    else if (l && l.cls === 'output' && g.input !== 'rec709' && !g.lutNote) { out = '由輸出型 LUT 取代'; note = '輸出型 LUT 取代 ACES 輸出轉換。匯出仍使用原檔。'; }
+    else { out = 'ACES 2.0 Rec.709'; note = '使用 ACES 2.0 將工作空間轉為 Rec.709 顯示。'; }
+  }
+  $('#outVal').textContent = out;
+  $('#outNote').textContent = note;
+  // 按住、復原、全部重設
+  $('#btnHold').disabled = !ready;
+  $('#btnHold').setAttribute('aria-pressed', String(!!S.raw));
+  $('#btnUndo').disabled = !ready || !GR.canUndo;
+  $('#btnResetAll').disabled = !ready || !dirtyGrade(g);
+  $('#rawFlag').hidden = !S.raw;
+  // 假設
+  const c = (it && it.source && it.source.colour) || {};
+  $('#aIn').textContent = g ? INPUT_NAME[g.input] + (confirmed ? '（已確認）' : '（未確認，暫定）') : '—';
+  $('#aShot').textContent = g ? g.shot + 'K' : '—';
+  $('#aK').textContent = g ? g.k + 'K' + (g.k === g.shot ? '（無變化）' : '') : '—';
+  $('#aRange').textContent = c.range === 'pc' ? '全範圍（pc）' : c.range === 'tv' ? '視訊範圍（tv）' : '未標記，暫以視訊範圍（tv）';
+  $('#aOut').textContent = out;
+  // 檢視區的輸入狀態
+  const chip = $('#tbInput');
+  const showChip = !!g && !lock;
+  chip.hidden = !showChip;
+  chip.className = 'chip' + (confirmed ? '' : ' chip--warn');
+  $('#tbInputDot').className = 'dot ' + (confirmed ? '' : 'warn');
+  $('#tbInputText').textContent = confirmed ? '輸入：' + INPUT_NAME[g.input] : '輸入未確認，未套用調色';
+}
+
+function setGradeParam (k, v, checkpoint) {
+  const p = GP[k];
+  v = Math.min(p.max, Math.max(p.min, v));
+  v = Number((Math.round(v / p.step) * p.step).toFixed(p.dec));
+  const patch = {};
+  patch[k] = v;
+  return gSet(patch, checkpoint);
+}
+function resetGradeParam (k) {
+  if (!GR.g) return;
+  if (k === 'k' ? GR.g.k === GR.g.shot : GR.g[k] === GP[k].def) return;
+  const id = GR.id;
+  gradeMsg(GP[k].label + '已重設' + (k === 'k' ? '為拍攝色溫 ' + GR.g.shot + 'K' : '') + '。可按「復原」還原。', 'ok');
+  gradeCall(id, 'grade', () => api.gradeReset(id, k, haveKey()));
+}
+function undoGrade () {
+  if (!GR.canUndo || !GR.id) return;
+  const id = GR.id;
+  gradeMsg('已復原上一步', 'ok');
+  gradeCall(id, 'grade', () => api.gradeUndo(id, haveKey()));
+}
+function holdOn () { if (!S.raw) { S.raw = true; presentFrame(); renderAll(); } }
+function holdOff () { if (S.raw) { S.raw = false; presentFrame(); renderAll(); } }
+
+function bindGrade () {
+  // 指標放開（或視窗失去焦點）時結束拖曳，面板改由主程序回覆的數值同步
+  const endDrag = () => { for (const k of ['exp', 'k', 'tint']) { GR.dragging[k] = false; GR.dragCp[k] = false; } };
+  document.addEventListener('pointerup', endDrag, true);
+  document.addEventListener('pointercancel', endDrag, true);
+  window.addEventListener('blur', () => { endDrag(); holdOff(); });
+  $$('input[name=inSp]').forEach(r => r.addEventListener('change', () => {
+    if (!GR.g || r.value === GR.g.input) return;
+    gSet({ input: r.value }, true);
+    gradeMsg('已改為 ' + INPUT_NAME[r.value] + '，需要重新確認。', 'warn');
+  }));
+  $('#btnConfirm').addEventListener('click', () => {
+    if (!GR.g || GR.g.confirmed) return;
+    gSet({ confirmed: true }, true);
+    gradeMsg('已確認輸入色彩空間：' + INPUT_NAME[GR.g.input] + '。', 'ok');
+  });
+  for (const k of ['exp', 'k', 'tint']) {
+    const sl = $('#s-' + k), nb = $('#n-' + k), rb = document.querySelector('[data-greset="' + k + '"]');
+    sl.addEventListener('pointerdown', () => { GR.dragging[k] = true; GR.dragCp[k] = false; });
+    sl.addEventListener('input', () => {
+      const cp = !GR.dragCp[k]; // 一次拖曳只記錄一個復原點
+      GR.dragCp[k] = true;
+      setGradeParam(k, Number(sl.value), cp);
+    });
+    sl.addEventListener('keydown', e => {
+      if (!GR.g) return;
+      const p = GP[k], cur = GR.g[k], big = e.shiftKey ? 10 : 1;
+      let v;
+      switch (e.key) {
+        case 'ArrowRight': case 'ArrowUp': v = cur + p.step * big; break;
+        case 'ArrowLeft': case 'ArrowDown': v = cur - p.step * big; break;
+        case 'PageUp': v = cur + p.step * 10; break;
+        case 'PageDown': v = cur - p.step * 10; break;
+        case 'Home': v = p.min; break;
+        case 'End': v = p.max; break;
+        default: return;
+      }
+      e.preventDefault();
+      setGradeParam(k, v, !e.repeat);
+    });
+    sl.addEventListener('dblclick', () => resetGradeParam(k));
+    nb.addEventListener('change', () => {
+      const v = parseFloat(nb.value);
+      if (!isFinite(v)) { renderAll(); return; }
+      setGradeParam(k, v, true);
+    });
+    rb.addEventListener('click', () => resetGradeParam(k));
+  }
+  $('#n-shot').addEventListener('change', e => {
+    const v = parseFloat(e.target.value);
+    if (!isFinite(v) || !GR.g) { renderAll(); return; }
+    const shot = Math.round(Math.min(12000, Math.max(2000, v)) / 50) * 50;
+    gSet({ shot }, true);
+    gradeMsg('拍攝色溫設為 ' + shot + 'K。');
+  });
+  $('#btnLoad').addEventListener('click', () => {
+    const it = sel();
+    if (!it || !GR.id) return;
+    gradeMsg('');
+    gradeCall(GR.id, 'lut', () => api.lutOpen(GR.id)).then(() => {
+      if (!GR.err && GR.g && GR.g.lut) gradeMsg('已載入 LUT：' + GR.g.lut.name + '。請選擇類型與輸入色彩空間後才會套用。', 'ok');
+    });
+  });
+  $$('input[name=lutCls]').forEach(r => r.addEventListener('change', () => {
+    if (!GR.g || !GR.g.lut || r.disabled) return;
+    gSet({ lutCls: r.value }, true);
+    gradeMsg('LUT 類型：' + LUT_CLS_NAME[r.value] + '。');
+  }));
+  $$('input[name=lutSpace]').forEach(r => r.addEventListener('change', () => {
+    if (!GR.g || !GR.g.lut || r.disabled) return;
+    gSet({ lutSpace: r.value }, true);
+    gradeMsg('LUT 輸入色彩空間：' + LUT_SPACE_NAME[r.value] + '。');
+  }));
+  $('#btnRemoveLut').addEventListener('click', () => {
+    if (!GR.id || !GR.g || !GR.g.lut) return;
+    gradeMsg('已移除 LUT。');
+    gradeCall(GR.id, 'grade', () => api.lutRemove(GR.id, haveKey()));
+  });
+  $('#btnResetAll').addEventListener('click', () => {
+    if (!GR.g || !dirtyGrade(GR.g)) return;
+    const id = GR.id;
+    gradeMsg('已全部重設（曝光、色溫、色調、LUT）。拍攝色溫不變。可按「復原」還原。', 'ok');
+    gradeCall(id, 'grade', () => api.gradeReset(id, 'all', haveKey()));
+  });
+  $('#btnUndo').addEventListener('click', undoGrade);
+  const hold = $('#btnHold');
+  hold.addEventListener('pointerdown', e => { e.preventDefault(); holdOn(); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => hold.addEventListener(t, holdOff));
+  hold.addEventListener('keydown', e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); holdOn(); } });
+  hold.addEventListener('keyup', e => { if (e.key === ' ' || e.key === 'Enter') holdOff(); });
+  hold.addEventListener('blur', holdOff);
+  $('#tabInfo').addEventListener('click', () => { S.tab = 'info'; renderAll(); });
+  $('#tabGrade').addEventListener('click', () => { S.tab = 'grade'; renderAll(); });
+}
+
 /* 事件 */
 document.addEventListener('pointerdown', () => { S.pointer = true; }, true);
 const release = () => { S.pointer = false; if (S.deferred) { S.deferred = false; scheduleRender(); } };
@@ -900,8 +1230,12 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape' && S.popOpen) { S.popOpen = false; renderAll(); $('#qBtn').focus(); return; }
+  const inText = e.target.matches && e.target.matches('input[type=number], input[type=text]');
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !inText) { e.preventDefault(); undoGrade(); return; }
+  if (e.key === '\\' && !inText && !e.repeat) { e.preventDefault(); holdOn(); return; }
   transportKey(e);
 });
+document.addEventListener('keyup', e => { if (e.key === '\\') holdOff(); });
 // 素材清單按鈕上的空白鍵：放開時一併吞掉，避免觸發按鈕的點擊（與 keydown 的播放切換不重複）
 document.addEventListener('keyup', e => {
   if ((e.key === ' ' || e.key === 'Spacebar') && e.target && e.target.closest && e.target.closest('.media')) e.preventDefault();
@@ -916,6 +1250,7 @@ new ResizeObserver(() => {
 }).observe($('#viewer'));
 
 /* 啟動 */
+bindGrade();
 window.addEventListener('message', e => {
   if (e.source !== window || !e.data || e.data.cgl !== 'player-port') return;
   const port = e.ports && e.ports[0];
@@ -927,9 +1262,11 @@ window.addEventListener('message', e => {
 });
 async function initGpu () {
   try {
-    S.gpu.api = await window.CglGpu.create($('#gpuStage'), { onLost: onGpuLost });
+    const shaders = await api.colorShaders();
+    S.gpu.api = await window.CglGpu.create($('#gpuStage'), { onLost: onGpuLost, shaders });
     S.gpu.ok = true;
     S.gpu.message = '';
+    GR.id = null; GR.g = null; GR.grading = false; GR.busy = false; GR.queue = null; S.gpu.frameId = null; // 新的 GPU 尚未有參數與畫格：重新讀取目前素材的設定
   } catch (err) {
     S.gpu.ok = false;
     S.gpu.message = '無法使用 WebGPU（' + errText(err) + '），只能預覽靜態畫格，不能播放。';
@@ -944,6 +1281,7 @@ function onGpuLost () {
   S.still.key = '';
   S.gpu.ok = false;
   S.gpu.api = null;
+  S.gpu.frameId = null;
   if (!S.gpu.retried) {
     S.gpu.retried = true;
     S.gpu.message = '圖形裝置已遺失，正在重建…';

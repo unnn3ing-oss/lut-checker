@@ -21,7 +21,7 @@ struct Params {
   slope: vec4<f32>,
   offset: vec4<f32>,
   power: vec4<f32>,
-  misc: vec4<f32>,          // x: exposure gain, y: saturation
+  misc: vec4<f32>,          // x: exposure gain, y: saturation, z: S-Log3 curve offset a, w: curve scale b (y = a + b·E′)
   flags: vec4<u32>,         // x: bit0 S-Log3 input, bit1 scene LUT, bit2 output LUT, bit3 display LUT
   scene: vec4<u32>,         // x: offset into luts, y: grid size, z: space (0 ACEScct, 1 S-Log3)
   output_lut: vec4<u32>,    // same fields
@@ -161,7 +161,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let slog = (P.flags.x & 1u) != 0u;
   var lin: vec3<f32>;
   if (slog) {
-    lin = slog3_dec3(v);
+    lin = slog3_dec3(vec3<f32>(P.misc.z) + P.misc.w * v);
   } else {
     lin = vec3<f32>(bt1886_decode(v.x), bt1886_decode(v.y), bt1886_decode(v.z));
   }

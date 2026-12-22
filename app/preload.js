@@ -35,6 +35,13 @@ contextBridge.exposeInMainWorld('cgl', {
   remove: id => ipcRenderer.invoke('engine:remove', id),
   setPreview: (id, mode) => ipcRenderer.invoke('engine:setPreview', id, mode),
   frame: id => ipcRenderer.invoke('engine:frame', id),
+  colorShaders: () => ipcRenderer.invoke('color:shaders'),
+  gradeGet: (id, haveKey) => ipcRenderer.invoke('grade:get', id, haveKey),
+  gradeSet: (id, patch, opts) => ipcRenderer.invoke('grade:set', id, patch, opts),
+  gradeReset: (id, key, haveKey) => ipcRenderer.invoke('grade:reset', id, key, haveKey),
+  gradeUndo: (id, haveKey) => ipcRenderer.invoke('grade:undo', id, haveKey),
+  lutOpen: id => ipcRenderer.invoke('lut:open', id),
+  lutRemove: (id, haveKey) => ipcRenderer.invoke('lut:remove', id, haveKey),
   onChange: cb => {
     const handler = (_event, item) => cb(item)
     ipcRenderer.on('engine:change', handler)

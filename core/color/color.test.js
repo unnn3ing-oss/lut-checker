@@ -309,13 +309,14 @@ test('S-Log3 full range: code/1023; limited range: (64 + 876 E) / 1023', () => {
   close(RANGE.decode(940, 10, 'limited'), 1, 0)
 })
 
-test('limited-range S-Log3 input decodes through the same E as the formula', () => {
-  for (const c of [64, 221, 512, 940]) {
-    const E = (c - 64) / 876
+test('limited-range S-Log3 matches the OCIO transfer table at the same integer code (full-range table)', () => {
+  // OCIO 的 S-Log3 轉換表以 10-bit 碼值 / 1023 為索引。限制範圍的碼值 L 對應同一個曲線輸入 (64 + 876·E′)/1023 = L/1023，
+  // 所以結果必須等於 OCIO 表中索引 L 的值（不是 E′ = (L−64)/876 經過曲線後的值）。
+  const t = ref('transfers.json')
+  for (const c of [64, 95, 221, 420, 512, 700, 940]) {
     const r = PIPE.renderCpu({ input: 'slog3-cine', bits: 10, range: 'limited', codes: [c, c, c] }, { returnAcesCg: true })
-    const lin = TF.slog3Decode(E)
-    const want = M.apply(CS.toAcesCg('sgamut3cine'), [lin, lin, lin])
-    for (let k = 0; k < 3; k++) close(r.acescg[k], want[k], 1e-9 * Math.max(1, Math.abs(want[k])), `code ${c}`)
+    const want = t.slog3_to_acescg_cine[c]
+    for (let k = 0; k < 3; k++) close(r.acescg[k], want, 1e-5 * Math.max(1, Math.abs(want)), `code ${c} ch ${k}`)
   }
 })
 

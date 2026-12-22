@@ -36,7 +36,7 @@ function renderCpu(input, opts = {}) {
   for (let p = 0; p < N; p++) {
     for (let c = 0; c < 3; c++) {
       const e = R.decode(codes[p * 3 + c], bits, range)
-      rgb[c] = spec.kind === 'slog3' ? TF.slog3Decode(e) : TF.bt1886Decode(e)
+      rgb[c] = spec.kind === 'slog3' ? TF.slog3Decode(R.curveInput(e, bits, range)) : TF.bt1886Decode(e)
     }
     let aces = M.apply(W, M.apply(toAces, rgb)).map(x => x * gain)
     const cct = aces.map(CCT)

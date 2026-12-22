@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const { execFileSync } = require('node:child_process')
 const { app, BrowserWindow, ipcMain, dialog, MessageChannelMain } = require('electron')
 const { createPlayer } = require('../core/player')
+const { GradeBook, rangeOf } = require('./colorcore')
 
 app.setName('ColorGradeLab')
 
@@ -39,6 +40,7 @@ let win = null
 let engine = null
 let engineError = ''
 let player = null
+let grades = null // 每個素材的調色設定（userData/grades.json）
 let playerPort = null // 與 renderer 之間的 MessagePort（影格走這條通道，不經過 contextBridge）
 
 // 找 ffmpeg / ffprobe：先看環境變數（FFMPEG / FFPROBE），再找 PATH。
@@ -159,11 +161,116 @@ function handle (channel, fn) {
   })
 }
 
+
+// 調色：設定只接受白名單欄位；LUT 只能經由原生對話框載入（路徑不由 renderer 提供）。
+const GRADE_KEYS = ['input', 'confirmed', 'exp', 'shot', 'k', 'tint', 'lutCls', 'lutSpace']
+const RESET_KEYS = ['exp', 'k', 'tint', 'all']
+function checkPatch (patch, haveKey) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('調色設定格式不正確')
+  const out = {}
+  for (const k of Object.keys(patch)) {
+    if (!GRADE_KEYS.includes(k)) throw new Error('未知的調色欄位：' + k)
+    const v = patch[k]
+    if (k === 'input' || k === 'lutCls' || k === 'lutSpace') {
+      if (typeof v !== 'string' || v.length > 32) throw new Error('調色設定格式不正確')
+    } else if (k === 'confirmed') {
+      if (typeof v !== 'boolean') throw new Error('調色設定格式不正確')
+    } else if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('調色設定格式不正確')
+    out[k] = v
+  }
+  return { patch: out, haveKey: checkKey(haveKey) }
+}
+function checkKey (k) {
+  if (k == null) return null
+  if (typeof k !== 'string' || k.length > 4096) throw new Error('調色設定格式不正確')
+  return k
+}
+function requireGrades () {
+  if (!grades) throw new Error('調色設定尚未就緒')
+  return grades
+}
+// 素材編號 -> 原始檔路徑（engine.add 的回傳順序與輸入路徑相同，所以可以對應）
+const enginePaths = new Map()
+function rememberPaths (paths, views) {
+  if (!Array.isArray(paths) || !Array.isArray(views)) return
+  paths.forEach((p, i) => { if (views[i] && views[i].id != null) enginePaths.set(String(views[i].id), p) })
+}
+// 只接受引擎清單中的素材；回傳色彩範圍（rangeOf：full 或 limited）與原始檔的大小、修改時間（檔案變更時調色不套用）。
+function clipInfo (id) {
+  const items = requireEngine().list()
+  const it = (Array.isArray(items) ? items : []).find(x => String(x.id) === String(id))
+  if (!it) throw new Error('找不到這個素材，可能已被移除')
+  const range = rangeOf(it.source && it.source.colour ? it.source.colour.range : null)
+  let media = null
+  const file = enginePaths.get(String(id))
+  if (file) {
+    try { const st = fs.statSync(file); media = { size: st.size, mtimeMs: st.mtimeMs } } catch (_) { media = null }
+  }
+  return { range, media }
+}
+// 取得素材的檢視（經過素材檢查）
+function gradeView (id, haveKey) {
+  const cid = checkId(id)
+  return requireGrades().view(cid, checkKey(haveKey), clipInfo(cid))
+}
+// 載入 LUT：失敗時說明原因並保留先前的設定（GradeBook.loadLut 不會改動設定）。
+async function openLut (id, haveKey) {
+  const book = requireGrades()
+  const clip = clipInfo(id)
+  const r = await dialog.showOpenDialog(win, { title: '載入 3D LUT', properties: ['openFile'], filters: [{ name: '3D LUT（.cube）', extensions: ['cube'] }] })
+  if (r.canceled || !r.filePaths.length) return book.view(id, haveKey, clip)
+  const file = r.filePaths[0]
+  const prev = book.grade(id).lut
+  try {
+    book.loadLut(id, file)
+  } catch (err) {
+    const keep = prev ? '已保留先前的 LUT（' + prev.name + '），未做變更。' : '目前沒有先前的 LUT，未做變更。'
+    throw new Error('無法載入「' + path.basename(file) + '」：' + (err && err.message ? err.message : String(err)) + ' ' + keep)
+  }
+  return book.view(id, haveKey, clip)
+}
+
 function registerIpc () {
   handle('app:status', () => {
     const t = toolStatus()
     if (engineError) return { ok: false, message: engineError }
     return t
+  })
+  handle('color:shaders', () => {
+    const dir = path.join(__dirname, '..', 'core', 'color', 'gpu')
+    return {
+      aces: fs.readFileSync(path.join(dir, 'aces2.wgsl'), 'utf8'),
+      pipeline: fs.readFileSync(path.join(dir, 'pipeline.wgsl'), 'utf8'),
+      textures: JSON.parse(fs.readFileSync(path.join(dir, 'aces2-textures.json'), 'utf8')),
+    }
+  })
+  handle('grade:get', (id, haveKey) => gradeView(id, haveKey))
+  handle('grade:set', (id, patch, opts) => {
+    const cid = checkId(id)
+    const c = checkPatch(patch, opts && opts.haveKey)
+    const clip = clipInfo(cid)
+    requireGrades().set(cid, c.patch, { checkpoint: !!(opts && opts.checkpoint), media: clip.media })
+    return gradeView(cid, c.haveKey)
+  })
+  handle('grade:reset', (id, key, haveKey) => {
+    if (!RESET_KEYS.includes(key)) throw new Error('未知的重設項目')
+    const cid = checkId(id)
+    clipInfo(cid)
+    requireGrades().reset(cid, key)
+    return gradeView(cid, haveKey)
+  })
+  handle('grade:undo', (id, haveKey) => {
+    const cid = checkId(id)
+    clipInfo(cid)
+    requireGrades().undo(cid)
+    return gradeView(cid, haveKey)
+  })
+  handle('lut:open', id => openLut(checkId(id), null))
+  handle('lut:remove', (id, haveKey) => {
+    const cid = checkId(id)
+    clipInfo(cid)
+    requireGrades().removeLut(cid)
+    return gradeView(cid, haveKey)
   })
   handle('files:open', async () => {
     requireEngine()
@@ -171,7 +278,12 @@ function registerIpc () {
     return r.canceled ? [] : r.filePaths
   })
   handle('engine:list', () => plain(requireEngine().list()))
-  handle('engine:add', async paths => plain(await requireEngine().add(checkPaths(paths))))
+  handle('engine:add', async paths => {
+    const list = checkPaths(paths)
+    const views = await requireEngine().add(list)
+    rememberPaths(list, views)
+    return plain(views)
+  })
   handle('engine:cancel', async id => { await requireEngine().cancel(checkId(id)) })
   handle('engine:buildProxy', async id => { await requireEngine().buildProxy(checkId(id)) })
   handle('engine:remeasure', async id => { await requireEngine().remeasure(checkId(id)) })
@@ -261,7 +373,7 @@ function createWindow () {
   if (TEST_HOOKS && process.env.CGL_TEST_ADD && engine) {
     const paths = process.env.CGL_TEST_ADD.split(path.delimiter).filter(Boolean)
     wc.once('did-finish-load', () => {
-      Promise.resolve(engine.add(paths)).catch(err => console.error('test add failed:', err && err.message))
+      Promise.resolve(engine.add(paths)).then(views => rememberPaths(paths, views)).catch(err => console.error('test add failed:', err && err.message))
     })
   }
 }
@@ -269,6 +381,7 @@ function createWindow () {
 // 結束前等待引擎關閉（最多 3 秒），之後才真正離開。
 let quitting = false
 function closeEngineThenQuit (event) {
+  if (grades) grades.flush()
   if (player) player.stop()
   if (quitting || !engine) return
   event.preventDefault()
@@ -281,6 +394,7 @@ function closeEngineThenQuit (event) {
 }
 
 app.whenReady().then(() => {
+  grades = new GradeBook(path.join(app.getPath('userData'), 'grades.json'))
   startEngine()
   registerIpc()
   createWindow()

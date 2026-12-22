@@ -7,6 +7,7 @@ const CS = require('../colorspace')
 const GRADE = require('../grade')
 const LUT = require('../lut')
 const { validate } = require('../validate')
+const R = require('../range')
 
 // Word layout of struct Params in pipeline.wgsl (4-byte words). Built from one allocator so the
 // offsets cannot drift from the order of the struct members.
@@ -45,6 +46,9 @@ function pack(input, opts = {}) {
   }
   f[W.misc] = GRADE.exposureGain(v.exposureStops)
   f[W.misc + 1] = v.cdl.sat
+  const [curveA, curveB] = R.curveAffine(v.bits, v.range) // S-Log3 曲線輸入：y = a + b·E′（限制範圍時為 (64+876E′)/1023）
+  f[W.misc + 2] = curveA
+  f[W.misc + 3] = curveB
 
   let flags = v.spec.kind === 'slog3' ? 1 : 0
   const lutsList = []

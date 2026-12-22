@@ -50,11 +50,13 @@
       <div class="tb">
         <span class="tb-name" id="tbName">未選取素材</span>
         <span class="chip" id="tbChip" hidden><i class="dot" id="tbDot"></i><span id="tbState"></span></span>
+        <span class="chip" id="tbInput" hidden><i class="dot warn" id="tbInputDot"></i><span id="tbInputText"></span></span>
         <span class="grow"></span>
       </div>
       <section class="viewer" id="viewer" data-panel="viewer" aria-label="檢視區">
         <div class="stage" id="stageWrap" hidden><canvas id="stage" aria-hidden="true"></canvas><canvas id="gpuStage" aria-hidden="true" hidden></canvas></div>
         <div class="badge" id="badge" hidden></div>
+        <div class="rawflag" id="rawFlag" hidden>按住中：原始</div>
         <div class="ph" id="ph" hidden>靜態畫格（非色彩基準）</div>
         <div class="msg" id="msgCard" hidden></div>
         <div class="empty" id="empty">
@@ -88,7 +90,120 @@
       <div class="vnote"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg><span>匯出一律使用原檔。代理檔只用於預覽。</span></div>
     </main>
 
-    <aside class="insp" id="insp" data-panel="insp" aria-label="檔案資訊"></aside>
+    <aside class="insp" id="insp" data-panel="insp" aria-label="檔案資訊與調色">
+      <div class="insp-tabs">
+        <div class="seg" role="group" aria-label="右側面板">
+          <button type="button" id="tabInfo" aria-pressed="false">資訊</button>
+          <button type="button" id="tabGrade" aria-pressed="true">調色</button>
+        </div>
+      </div>
+      <div class="insp-body">
+        <div id="pInfo" data-panel="info" hidden></div>
+
+        <div id="pGrade" data-panel="grade">
+          <p class="gmsg" id="gMsg" role="status"></p>
+
+          <section class="sec">
+            <h3>輸入色彩空間</h3>
+            <div class="stline"><i class="dot warn" id="inDot"></i><span id="inStatus"></span></div>
+            <p class="hint" id="inSuggest"></p>
+            <div class="radios" role="radiogroup" aria-label="輸入色彩空間">
+              <label class="opt"><input type="radio" name="inSp" value="slog3-cine"><span>S-Log3/S-Gamut3.Cine<small>XAVC 素材常見設定，建議先確認</small></span></label>
+              <label class="opt"><input type="radio" name="inSp" value="slog3-s3"><span>S-Log3/S-Gamut3<small>對數曲線，S-Gamut3 色域比 S-Gamut3.Cine 寬</small></span></label>
+              <label class="opt"><input type="radio" name="inSp" value="rec709"><span>Rec.709<small>已是顯示用色彩，不做色調映射</small></span></label>
+            </div>
+            <div class="acts"><button type="button" class="btn btn--pri" id="btnConfirm">確認輸入色彩空間</button></div>
+          </section>
+
+          <section class="sec">
+            <h3>基本調整</h3>
+            <div class="prm">
+              <div class="prm-h"><label for="s-exp">曝光<span class="unit">stop</span></label>
+                <input type="number" class="num-in" id="n-exp" min="-5" max="5" step="0.1" aria-label="曝光數值（stop）">
+                <button type="button" class="btn btn--sm btn--out" data-greset="exp" aria-label="重設曝光">重設</button></div>
+              <input type="range" id="s-exp" min="-5" max="5" step="0.1" value="0" aria-describedby="p-exp-note">
+              <p class="prm-note" id="p-exp-note">雙擊滑桿或按「重設」回到 0。方向鍵微調，Shift 加大步距。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="n-shot">拍攝色溫<span class="unit">K</span></label>
+                <input type="number" class="num-in" id="n-shot" min="2000" max="12000" step="50" aria-label="拍攝色溫（K）"></div>
+              <p class="prm-note">相機拍攝時設定的值。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="s-k">色溫<span class="unit">K</span></label>
+                <input type="number" class="num-in" id="n-k" min="2000" max="12000" step="50" aria-label="色溫（K）">
+                <button type="button" class="btn btn--sm btn--out" data-greset="k" aria-label="重設色溫">重設</button></div>
+              <input type="range" id="s-k" min="2000" max="12000" step="50" value="5500" aria-describedby="p-k-note">
+              <p class="prm-note" id="p-k-note">等於拍攝色溫即無變化；數值越高畫面越暖。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="s-tint">色調<span class="unit">相對值</span></label>
+                <input type="number" class="num-in" id="n-tint" min="-100" max="100" step="1" aria-label="色調數值">
+                <button type="button" class="btn btn--sm btn--out" data-greset="tint" aria-label="重設色調">重設</button></div>
+              <input type="range" id="s-tint" min="-100" max="100" step="1" value="0">
+              <p class="prm-note">正值偏洋紅，負值偏綠。</p>
+            </div>
+          </section>
+
+          <section class="sec">
+            <h3>3D LUT（.cube）</h3>
+            <div class="acts mt0">
+              <button type="button" class="btn btn--out" id="btnLoad">載入 .cube</button>
+            </div>
+            <p class="hint danger" id="lutErr" role="alert" hidden></p>
+            <div id="lutBox" hidden>
+              <dl class="kv mt10">
+                <dt>檔名</dt><dd id="lutName"></dd>
+                <dt>尺寸</dt><dd class="num" id="lutSize"></dd>
+              </dl>
+              <p class="hint mt10">選擇類型後 LUT 才會套用：</p>
+              <div class="radios" role="radiogroup" aria-label="LUT 類型">
+                <label class="opt"><input type="radio" name="lutCls" value="scene"><span>場景型<small>場景型 LUT 是在基本調整之後套用的風格。</small></span></label>
+                <label class="opt"><input type="radio" name="lutCls" value="output"><span>輸出型<small>取代 ACES 輸出轉換，只用於 log 來源。</small></span></label>
+                <label class="opt"><input type="radio" name="lutCls" value="display"><span>顯示域<small>直接作用在 Rec.709 顯示值上，作為創意 look。</small></span></label>
+              </div>
+              <div id="lutSpaceBox" hidden>
+                <p class="hint mt10">這個 LUT 的輸入色彩空間：</p>
+                <div class="radios" role="radiogroup" aria-label="LUT 輸入色彩空間">
+                  <label class="opt"><input type="radio" name="lutSpace" value="acescct"><span>ACEScct</span></label>
+                  <label class="opt"><input type="radio" name="lutSpace" value="slog3-sgamut3cine"><span>S-Log3 S-Gamut3.Cine</span></label>
+                  <label class="opt"><input type="radio" name="lutSpace" value="slog3-sgamut3"><span>S-Log3 S-Gamut3</span></label>
+                </div>
+              </div>
+              <p class="hint" id="lutDisplayNote" hidden>顯示域 LUT 的輸入固定為顯示值，不需要選擇。</p>
+              <p class="hint" id="lutWarn"></p>
+              <div class="acts"><button type="button" class="btn btn--out btn--danger" id="btnRemoveLut">移除 LUT</button></div>
+            </div>
+          </section>
+
+          <section class="sec">
+            <h3>輸出</h3>
+            <dl class="kv"><dt>輸出轉換</dt><dd id="outVal"></dd></dl>
+            <p class="hint" id="outNote"></p>
+          </section>
+
+          <section class="sec">
+            <div class="acts mt0">
+              <button type="button" class="btn btn--out" id="btnHold" aria-pressed="false">按住看原始</button>
+              <button type="button" class="btn btn--out" id="btnUndo"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>復原</span></button>
+              <button type="button" class="btn btn--out" id="btnResetAll">全部重設</button>
+            </div>
+            <p class="hint">按住看原始：放開即回到調色結果，也可按住「\」鍵。全部重設只清除曝光、色溫、色調與 LUT，不改變輸入色彩空間的確認狀態。復原快捷鍵：Ctrl/⌘ + Z。</p>
+          </section>
+        </div>
+      </div>
+
+      <div class="assume" aria-live="polite">
+        <p class="assume-h">目前假設</p>
+        <dl>
+          <dt>輸入</dt><dd id="aIn">—</dd>
+          <dt>拍攝色溫</dt><dd class="num" id="aShot">—</dd>
+          <dt>色溫</dt><dd class="num" id="aK">—</dd>
+          <dt>範圍</dt><dd id="aRange">—</dd>
+          <dt>輸出</dt><dd id="aOut">—</dd>
+        </dl>
+      </div>
+    </aside>
   </div>
 
   <footer class="ftr"><span id="fSum"></span><span class="grow"></span><span>代理檔存於本機快取，不寫入原檔旁</span></footer>

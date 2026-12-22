@@ -34,4 +34,20 @@ function encode(v, bits, range) {
   return Math.min(max, Math.max(0, code))
 }
 
-module.exports = { decode, encode }
+// S-Log3 曲線的輸入：y = a + b·E′。full 為 y = E′（碼值 / (2^b−1)）；limited 為 y = (16·2^(b−8) + 219·2^(b−8)·E′) / (2^b−1)，
+// 10-bit 即 y = (64 + 876·E′) / 1023，也就是碼值 / 1023。曲線本身以碼值比例作為輸入（18% 灰在 420/1023）。
+function curveAffine(bits, range) {
+  checkBits(bits)
+  checkRange(range)
+  if (range === 'full') return [0, 1]
+  const max = 2 ** bits - 1
+  const s = 2 ** (bits - 8)
+  return [16 * s / max, 219 * s / max]
+}
+
+function curveInput(e, bits, range) {
+  const [a, b] = curveAffine(bits, range)
+  return a + b * e
+}
+
+module.exports = { decode, encode, curveAffine, curveInput }
