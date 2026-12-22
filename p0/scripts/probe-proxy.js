@@ -29,6 +29,8 @@ const GAIN_MIN = 0.98, GAIN_MAX = 1.02
 // Y 變異（碼值²，以 16×16 區塊平均計）低於此值視為平面：增益與時間對齊無法判定。
 // 注意：近乎無雜訊的靜態畫面，即使偏移一幀也量不出來，會判為平面或對齊通過。
 const FLAT_VAR = 1
+// 超亮／超暗：參考 8×8 區塊平均 ≥ 952 或 ≤ 52 的區塊；樣本不到全部 Y 的 0.05% 視為未測試；區塊平均差絕對值 > 3 碼值視為夾限
+const HI_REF = 952, LO_REF = 52, CLIP_MIN_SHARE = 0.0005, CLIP_MEAN = 3
 const PIX = 'yuv422p10le'
 const HW_FORMAT = 'p210le' // hwdownload 輸出格式，對應 yuv422p10le
 // 變體：ks = prores_ks（軟體，各平台）；vt = Apple prores_videotoolbox（僅 darwin）。LT 需 --lt。
@@ -71,7 +73,7 @@ function countDecoded(file) {
 }
 
 // 單次轉檔。hw = true 時先試 VideoToolbox 硬解（失敗或影格不足由呼叫端改用軟解）。
-// Apple 編碼器需 format=p210le 與 -allow_sw 1；色彩 range 以 -color_range 宣告，不由濾鏡轉換。
+// ks：range 以 -color_range 宣告（否則編碼器會壓縮 pc）。vt（Apple）：pc 來源只以 setparams=range=tv 改標記，不傳 -color_range；需 format=p210le 與 -allow_sw 1。
 function transcodeOnce(file, out, src, W, H, v, hw) {
   const tags = tagFilter(src)
   const range = declared(src.color_range) ? ['-color_range', src.color_range] : []
@@ -118,6 +120,8 @@ async function levels(refArgs, proxyArgs, W, H) {
   const counts = [W * H, (W / 2) * H, (W / 2) * H]
   const acc = counts.map(() => ({ sum: 0, sq: 0 }))
   const Y = { n: 0, sx: 0, sy: 0, sxx: 0, sxy: 0 } // 增益用：16×16 區塊平均
+  // 超亮／超暗夾限檢查：原檔 Y ≥ 952 與 ≤ 52 兩區，代理檔是否夾在較窄的範圍
+  const C = { hiN: 0, hiD: 0, loN: 0, loD: 0, refMin: 1023, refMax: 0, proMin: 1023, proMax: 0 }
   const al = { same: 0, prevRef: 0, nextRef: 0 } // 時間對齊：同幀、代理檔對上一幀原檔、代理檔對下一幀原檔
   const procs = []
   const ga = rawFrames(refArgs, size, procs), gb = rawFrames(proxyArgs, size, procs)
@@ -127,6 +131,9 @@ async function levels(refArgs, proxyArgs, W, H) {
       const [x, y] = await Promise.all([ga.next(), gb.next()])
       if (x.done || y.done) { if (x.done !== y.done) throw new Error('影格數不一致'); break }
       const r = new Uint16Array(new Uint8Array(x.value).buffer), p = new Uint16Array(new Uint8Array(y.value).buffer)
+      // 原檔 Y 的真實極值（夾限前）；參考再夾到 ProRes 可儲存的 4–1019，避免飽和高光造成誤判
+      for (let i = 0; i < W * H; i++) { const a = r[i]; if (a < C.refMin) C.refMin = a; if (a > C.refMax) C.refMax = a }
+      for (let i = 0; i < r.length; i++) r[i] = Math.min(1019, Math.max(4, r[i]))
       let o = 0
       counts.forEach((c, k) => { for (let i = o; i < o + c; i++) { const d = p[i] - r[i]; acc[k].sum += d; acc[k].sq += d * d } o += c })
       for (let by = 0; by + 16 <= H; by += 16) for (let bx = 0; bx + 16 <= W; bx += 16) {
@@ -134,6 +141,15 @@ async function levels(refArgs, proxyArgs, W, H) {
         for (let j = by; j < by + 16; j++) for (let i = j * W + bx, e = i + 16; i < e; i++) { a += r[i]; b += p[i] }
         a /= 256; b /= 256
         Y.n++; Y.sx += a; Y.sy += b; Y.sxx += a * a; Y.sxy += a * b
+      }
+      for (let i = 0; i < W * H; i++) { const b = p[i]; if (b < C.proMin) C.proMin = b; if (b > C.proMax) C.proMax = b }
+      // 超亮／超暗夾限：以 8×8 區塊平均選區（參考區塊平均 ≥ 952 或 ≤ 52），累計 代理－參考 的區塊平均差
+      for (let by = 0; by + 8 <= H; by += 8) for (let bx = 0; bx + 8 <= W; bx += 8) {
+        let a = 0, b = 0
+        for (let j = by; j < by + 8; j++) for (let i = j * W + bx, e = i + 8; i < e; i++) { a += r[i]; b += p[i] }
+        a /= 64; b /= 64
+        if (a >= HI_REF) { C.hiN += 64; C.hiD += 64 * (b - a) }
+        if (a <= LO_REF) { C.loN += 64; C.loD += 64 * (b - a) }
       }
       al.same += mad(p, r, W * H)
       if (prevR) { al.prevRef += mad(p, prevR, W * H); al.nextRef += mad(prevP, r, W * H) }
@@ -156,7 +172,18 @@ async function levels(refArgs, proxyArgs, W, H) {
   const varRef = Y.sxx / N - mx * mx
   const gain = varRef > 0 ? (Y.sxy / N - mx * my) / varRef : null
   const alignment = n >= 2 ? { same: +(al.same / n).toFixed(3), prevRef: +(al.prevRef / (n - 1)).toFixed(3), nextRef: +(al.nextRef / (n - 1)).toFixed(3) } : null
-  return { frames: n, meanDiff, psnr, varRefY: +varRef.toFixed(3), gainY: gain === null ? null : +gain.toFixed(4), alignment }
+  const total = W * H * n
+  const region = (N, D, label) => {
+    const share = N / total
+    const meanDiff = N ? +(D / N).toFixed(3) : null
+    const status = share < CLIP_MIN_SHARE ? 'untested' : Math.abs(D / N) > CLIP_MEAN ? 'clamped' : 'ok'
+    return { label, count: N, share: +share.toFixed(5), meanDiff, status }
+  }
+  const clip = {
+    hi: region(C.hiN, C.hiD, `≥${HI_REF}`), lo: region(C.loN, C.loD, `≤${LO_REF}`),
+    refMin: C.refMin, refMax: C.refMax, proxyMin: C.proMin, proxyMax: C.proMax,
+  }
+  return { frames: n, meanDiff, psnr, varRefY: +varRef.toFixed(3), gainY: gain === null ? null : +gain.toFixed(4), alignment, clip }
 }
 
 // 解碼速度：與 probe-video 相同做法（含 hwdownload，硬解失敗不會無聲退回軟解）
@@ -198,6 +225,7 @@ async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) 
   result.frames = frames
   const reasons = [] // 失敗原因（與內容無關的檢查，以及平面平均差）
   const notes = [] // 無法判定的原因
+  const clipUntested = [] // 夾限區未測試：列印但不改變判定
   if (frames !== expected) reasons.push(`影格數 ${frames}，預期 ${expected}`)
   // 色彩標記：只記資訊，不進判定
   const pr = probe(out, ['-select_streams', 'v:0', '-show_entries', 'stream=color_range,color_space,color_transfer,color_primaries'])
@@ -205,15 +233,20 @@ async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) 
   const lost = declaredKeys.filter(k => pr[k] !== src[k])
   // 只記資訊，不進判定：ProRes MOV 不記錄 color_range，primaries／transfer／matrix 須三者俱全才寫入 colr
   result.tags = { declared: Object.fromEntries(declaredKeys.map(k => [k, src[k]])), preserved: lost.length === 0, lost,
-    rangeRelabel: v.enc === 'vt' && declared(src.color_range) ? { source: src.color_range, proxy: 'tv', note: 'Apple 變體只改標記為 tv，像素未動；外部播放器會把這個代理檔當成 tv，App 必須使用原檔的 range' } : null,
+    rangeRelabel: v.enc === 'vt' && src.color_range === 'pc' ? { source: src.color_range, proxy: 'tv', note: 'Apple 變體只改標記為 tv，像素未動；外部播放器會把這個代理檔當成 tv，App 必須使用原檔的 range' } : null,
     note: '代理檔不一定保留原檔標記（ProRes MOV 限制）；App 必須讀取原檔的色彩標記' }
   // 色階與時間對齊：代理檔 vs 同濾鏡處理的原檔（同一時間窗、--noautorotate）
   try {
     const lv = await levels(['-noautorotate', ...win, '-i', file, '-map', '0:v:0', '-vf', filt(W, H)], ['-noautorotate', '-i', out, '-map', '0:v:0'], W, H)
     const flat = lv.varRefY < FLAT_VAR
-    result.levels = { meanDiff: lv.meanDiff, psnr: lv.psnr, varRefY: lv.varRefY, gainY: lv.gainY, alignment: lv.alignment, flat }
+    result.levels = { meanDiff: lv.meanDiff, psnr: lv.psnr, varRefY: lv.varRefY, gainY: lv.gainY, alignment: lv.alignment, flat , clip: lv.clip }
     if (lv.frames !== expected) reasons.push(`比對影格 ${lv.frames}，預期 ${expected}`)
     PLANES.forEach(p => { if (Math.abs(lv.meanDiff[p]) > MAX_MEAN_DIFF) reasons.push(`${p} 平均差 ${lv.meanDiff[p]} 碼值，超過 ${MAX_MEAN_DIFF}`) })
+    for (const k of ['hi', 'lo']) {
+      const c = lv.clip[k]
+      if (c.status === 'clamped') reasons.push(`原檔 Y ${c.label} 區被夾限：區塊平均差 ${c.meanDiff} 碼值，超過 ±${CLIP_MEAN}`)
+      if (c.status === 'untested') clipUntested.push(`Y ${c.label} 未測試：樣本只佔 ${(c.share * 100).toFixed(3)}%（需 ≥ 0.05%）`)
+    }
     if (flat) {
       notes.push(`影像接近平面（Y 變異 ${lv.varRefY} < ${FLAT_VAR}），增益與時間對齊無法判定`)
     } else {
@@ -232,7 +265,7 @@ async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) 
   if (!(best >= MIN_SPEED)) reasons.push(`代理檔解碼 ${best}x，未達 ${MIN_SPEED}x`)
   if (!KEEP) fs.rmSync(out, { force: true }) // 代理檔在 --keep 時保留於 media/proxy/，否則隨暫存資料夾刪除
   const verdict = reasons.length ? 'FAIL' : notes.length ? 'UNDETERMINED' : 'PASS'
-  return { ...result, verdict, pass: verdict === 'PASS', reasons, notes }
+  return { ...result, verdict, pass: verdict === 'PASS', reasons, notes, clipUntested }
 }
 
 const LABEL = { PASS: 'PASS', FAIL: 'FAIL', UNDETERMINED: '無法判定' }
@@ -265,6 +298,8 @@ async function main() {
           `平均差 Y ${lv ? lv.meanDiff.Y : '—'} / Cb ${lv ? lv.meanDiff.Cb : '—'} / Cr ${lv ? lv.meanDiff.Cr : '—'} 碼值  增益 ${lv ? lv.gainY : '—'}  PSNR Y ${psnrY} dB  解碼 ${dec ? dec.bestSpeed : '—'}x`)
         r.reasons.forEach(t => console.log('     原因：' + t))
         r.notes.forEach(t => console.log('     註：' + t))
+        r.clipUntested.forEach(t => console.log('     未測試：' + t + '（不代表通過）'))
+        if (lv) console.log(`     夾限：超亮 ${lv.clip.hi.status} 區塊差 ${lv.clip.hi.meanDiff}；超暗 ${lv.clip.lo.status} 區塊差 ${lv.clip.lo.meanDiff}；原檔 ${lv.clip.refMin}–${lv.clip.refMax}，代理檔 ${lv.clip.proxyMin}–${lv.clip.proxyMax}`)
       }
       entry.pass = entry.variants.every(v => v.pass)
       entry.verdict = entry.variants.some(v => v.verdict === 'FAIL') ? 'FAIL' : entry.variants.some(v => v.verdict === 'UNDETERMINED') ? 'UNDETERMINED' : 'PASS'
