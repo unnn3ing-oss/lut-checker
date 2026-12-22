@@ -113,6 +113,22 @@ node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full] [--lt]
 - RAW 判定：PASS 只代表「可開啟＋速度」，黑位、線性、色彩未驗證。速度門檻只適用於 44 MP 以上的檔案；較小的檔案只記錄時間。
 - 結果 JSON 會寫在 `p0/results/`，見下方「樣片」一節的隱私提醒。
 
+## 播放路由（`route/`）
+
+決定每個檔案要直接播原檔（硬解或軟解），還是先建立半解析度代理檔。模組只用 Node 內建模組，不依賴 Electron。
+
+```sh
+node --test route/route.test.js                 # 單元測試（決策函式、轉檔參數、快取鍵）
+node route/cli.js <檔案或資料夾>…               # 每個檔案印一行，結果寫入 results/route.json
+ROUTE_FORCE=proxy node route/cli.js <…>        # 強制走代理檔路徑（機器太快或太慢時測試用）
+```
+
+- 門檻：硬解 ≥ 1.5 倍、軟解 ≥ 2 倍影格率（`route/route.js` 的 `HW_MIN_SPEED`、`SW_MIN_SPEED`）。測速只解前 3 秒。
+- 代理檔寫入使用者快取資料夾（macOS 為 `~/Library/Caches/ColorGradeLab/proxy`，其他為 `$XDG_CACHE_HOME` 或 `~/.cache`），不放在原檔旁邊。先寫暫存檔，影格數與來源相同才改名；失敗會刪除暫存檔並退回原檔（`mode: "fallback"`）。
+- 快取鍵為真實路徑、大小、修改時間與編碼設定；命中時不重新轉檔。
+- 結果物件的 `source`（色彩標記、範圍、旋轉）一律來自原檔。代理檔不保證保留這些資訊，App 匯出必須用 `originalPath`。
+- 代理檔以 `-noautorotate` 轉檔，旋轉資訊不在代理檔內，App 要套用 `source.rotation`。
+
 ## 要人工看的項目
 
 | 項目 | 做法 |

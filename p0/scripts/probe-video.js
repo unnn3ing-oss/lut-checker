@@ -38,8 +38,9 @@ for (const file of files(inputs, /\.(mp4|mov|mxf|mkv|webm|m4v|avi|mts|m2ts|braw|
   const fps = rate(s.avg_frame_rate) || rate(s.r_frame_rate)
   if (!s.pix_fmt || !(fps > 0)) { results.push({ file: path.basename(file), pass: false, error: 'FFmpeg 無法讀取' }); console.log('FAIL', path.basename(file), 'FFmpeg 無法讀取'); continue }
   // 預期影格數：前 10 秒的 packet 數（視訊一個 packet 一張影格）；不依賴 frame rate 的 metadata，MPEG-TS 也較可靠
-  const expected = Number(run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-count_packets', '-read_intervals', '%+' + SECONDS,
-    '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', file]).stdout.split('\n')[0])
+  // 旋轉的片子 csv 輸出會帶尾隨逗號（"72,"），用 parseInt 取數字
+  const expected = parseInt(run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-count_packets', '-read_intervals', '%+' + SECONDS,
+    '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', file]).stdout, 10) || 0
   const bench = extra => {
     const m = measure(FFMPEG, ['-v', 'error', '-nostats', '-progress', 'pipe:1', ...extra.pre, '-t', String(SECONDS), '-i', file,
       '-map', '0:v:0', ...extra.post, '-fps_mode', 'passthrough', '-f', 'null', '-'])
