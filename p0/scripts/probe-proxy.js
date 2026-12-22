@@ -1,0 +1,245 @@
+#!/usr/bin/env node
+'use strict'
+// P0: 半解析度代理檔（ProRes 422 Proxy 與 LT）檢查。只讀原檔；代理檔寫入暫存資料夾（--keep 時寫入 media/proxy/，同名會覆寫）。
+// 代理檔只做縮放（area），不做色彩或範圍轉換。判定（10-bit 碼值）：
+//   - 影格數 = 來源在同一時間窗內解碼出的影格數
+//   - 時間對齊：Y 平面的平均絕對差，在同一幀最小（不可偏移 ±1 幀）
+//   - 各平面平均差 ≤ 1 碼值
+//   - Y 增益 cov(原檔, 代理檔) / var(原檔) 介於 0.98 與 1.02
+//   - 代理檔解碼 ≥ 3 倍即時
+// 影像接近平面（Y 變異 < 1）時，增益與時間對齊無法判定，整體判定為「無法判定」（平均差仍會判）。
+// 色彩標記遺失只記為資訊（tags.lost）；App 一律從原檔讀取色彩標記。轉檔速度只記錄，不判定。
+const fs = require('fs'), os = require('os'), path = require('path')
+const { spawn } = require('child_process')
+const { run, need, measure, files, save } = require('./common')
+const FFMPEG = process.env.FFMPEG || 'ffmpeg', FFPROBE = process.env.FFPROBE || 'ffprobe'
+const KEEP = process.argv.includes('--keep'), FULL = process.argv.includes('--full')
+const inputs = process.argv.slice(2).filter(a => !a.startsWith('--'))
+if (!inputs.length) { console.error('用法：node probe-proxy.js <影片檔或資料夾>… [--keep] [--full]'); process.exit(1) }
+need(FFMPEG, 'brew install ffmpeg'); need(FFPROBE, 'brew install ffmpeg')
+const version = run(FFMPEG, ['-version']).stdout.split('\n')[0]
+if (!(Number((/version n?(\d+)/.exec(version) || [])[1]) >= 7)) { console.error('需要 FFmpeg 7 以上，目前：' + version); process.exit(1) }
+const SECONDS = 10
+const MIN_SPEED = 3 // 代理檔解碼速度（倍數即時）
+const MAX_MEAN_DIFF = 1 // 各平面平均差上限（10-bit 碼值，取絕對值）
+const GAIN_MIN = 0.98, GAIN_MAX = 1.02
+// Y 變異（碼值²，以 16×16 區塊平均計）低於此值視為平面：增益與時間對齊無法判定。
+// 注意：近乎無雜訊的靜態畫面，即使偏移一幀也量不出來，會判為平面或對齊通過。
+const FLAT_VAR = 1
+const PIX = 'yuv422p10le'
+const HW_FORMAT = 'p210le' // hwdownload 輸出格式，對應 yuv422p10le
+const VARIANTS = [{ key: 'proxy', name: 'ProRes 422 Proxy', profile: 0 }, { key: 'lt', name: 'ProRes 422 LT', profile: 1 }]
+// 色彩標記。primaries／transfer／matrix 由 setparams 寫在影格上（ProRes 編碼器忽略 -color_primaries 等選項）；
+// range 必須用編碼器選項 -color_range 宣告，否則編碼器會把 pc 壓成 tv（實測 Y 平均偏移約 -7 碼值）。
+const TAGS = [['color_primaries', 'color_primaries'], ['color_transfer', 'color_trc'], ['color_space', 'colorspace'], ['color_range', 'color_range']]
+const declared = v => !!v && !['unknown', 'unspecified'].includes(v)
+const PLANES = ['Y', 'Cb', 'Cr']
+const win = FULL ? [] : ['-t', String(SECONDS)] // 輸入選項，須放在 -i 之前
+let tempDir = null // 暫存資料夾：中斷時清掉
+const cleanup = () => { if (!KEEP && tempDir) fs.rmSync(tempDir, { recursive: true, force: true }) }
+process.on('SIGINT', () => { cleanup(); process.exit(130) })
+
+// ffprobe 對 MPEG-TS 會把 stream 印兩次：只取第一次出現的值
+const probe = (file, entries) => {
+  const out = {}
+  run(FFPROBE, ['-v', 'error', ...entries, '-of', 'default=noprint_wrappers=1', file]).stdout.split('\n').forEach(line => {
+    const i = line.indexOf('=')
+    if (i > 0 && !((line.slice(0, i)) in out)) out[line.slice(0, i)] = line.slice(i + 1).trim()
+  })
+  return out
+}
+const rate = r => { const [a, b] = (r || '').split('/').map(Number); return b ? a / b : NaN }
+const half = n => 2 * Math.round(n / 4) // 寬高各取一半，取偶數
+const filt = (W, H) => `scale=${W}:${H}:flags=area`
+const tagFilter = src => {
+  const kv = TAGS.filter(([k]) => k !== 'color_range' && declared(src[k])).map(([k, opt]) => `${opt}=${src[k]}`)
+  return kv.length ? ',setparams=' + kv.join(':') : ''
+}
+// 來源在同一時間窗內解碼出的影格數（與轉檔、比對用同一組輸入選項）
+function countDecoded(file) {
+  const r = run(FFMPEG, ['-v', 'error', '-nostats', '-progress', 'pipe:1', ...win, '-noautorotate', '-i', file, '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'null', '-'])
+  const c = [...r.stdout.matchAll(/^frame=(\d+)/gm)]
+  return c.length ? Number(c[c.length - 1][1]) : 0
+}
+
+// 轉檔：只取影像（FULL 時連音訊 copy），fps_mode passthrough 保持影格數與影格率，不自動旋轉
+function transcode(file, out, src, W, H, profile) {
+  const vf = filt(W, H) + tagFilter(src)
+  const range = declared(src.color_range) ? ['-color_range', src.color_range] : []
+  return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, '-noautorotate', '-i', file, '-map', '0:v:0', ...(FULL ? ['-map', '0:a?', '-c:a', 'copy'] : []),
+    '-vf', vf, '-fps_mode', 'passthrough', '-c:v', 'prores_ks', '-profile:v', String(profile), '-vendor', 'apl0', '-pix_fmt', PIX, ...range, '-y', out])
+}
+
+// 逐幀讀取解碼後的原始影格（10-bit 4:2:2），不落地成檔案；結束或出錯時一律殺掉子行程
+async function* rawFrames(args, size, procs) {
+  const p = spawn(FFMPEG, ['-v', 'error', '-nostats', ...args, '-fps_mode', 'passthrough', '-pix_fmt', PIX, '-f', 'rawvideo', '-'], { stdio: ['ignore', 'pipe', 'ignore'] })
+  procs.push(p)
+  const exited = new Promise(r => p.on('close', r))
+  try {
+    let parts = [], len = 0
+    for await (const c of p.stdout) {
+      parts.push(c); len += c.length
+      while (len >= size) {
+        const all = Buffer.concat(parts, len)
+        yield all.subarray(0, size)
+        parts = [all.subarray(size)]; len = all.length - size
+      }
+    }
+    if ((await exited) !== 0) throw new Error('FFmpeg 解碼失敗')
+  } finally { p.kill('SIGKILL') }
+}
+
+// Y 平面平均絕對差（逐幀）
+const mad = (a, b, N) => { let s = 0; for (let i = 0; i < N; i++) s += Math.abs(a[i] - b[i]); return s / N }
+
+// 代理檔與「同一濾鏡處理的原檔」逐樣本比較
+async function levels(refArgs, proxyArgs, W, H) {
+  const size = 4 * W * H // 每張影格 Y + Cb + Cr，每樣本 2 bytes
+  const counts = [W * H, (W / 2) * H, (W / 2) * H]
+  const acc = counts.map(() => ({ sum: 0, sq: 0 }))
+  const Y = { n: 0, sx: 0, sy: 0, sxx: 0, sxy: 0 } // 增益用：16×16 區塊平均
+  const al = { same: 0, prevRef: 0, nextRef: 0 } // 時間對齊：同幀、代理檔對上一幀原檔、代理檔對下一幀原檔
+  const procs = []
+  const ga = rawFrames(refArgs, size, procs), gb = rawFrames(proxyArgs, size, procs)
+  let prevR = null, prevP = null, n = 0
+  try {
+    for (;;) {
+      const [x, y] = await Promise.all([ga.next(), gb.next()])
+      if (x.done || y.done) { if (x.done !== y.done) throw new Error('影格數不一致'); break }
+      const r = new Uint16Array(new Uint8Array(x.value).buffer), p = new Uint16Array(new Uint8Array(y.value).buffer)
+      let o = 0
+      counts.forEach((c, k) => { for (let i = o; i < o + c; i++) { const d = p[i] - r[i]; acc[k].sum += d; acc[k].sq += d * d } o += c })
+      for (let by = 0; by + 16 <= H; by += 16) for (let bx = 0; bx + 16 <= W; bx += 16) {
+        let a = 0, b = 0
+        for (let j = by; j < by + 16; j++) for (let i = j * W + bx, e = i + 16; i < e; i++) { a += r[i]; b += p[i] }
+        a /= 256; b /= 256
+        Y.n++; Y.sx += a; Y.sy += b; Y.sxx += a * a; Y.sxy += a * b
+      }
+      al.same += mad(p, r, W * H)
+      if (prevR) { al.prevRef += mad(p, prevR, W * H); al.nextRef += mad(prevP, r, W * H) }
+      prevR = r; prevP = p; n++
+    }
+  } finally {
+    procs.forEach(p => p.kill('SIGKILL'))
+    await Promise.allSettled([ga.return(), gb.return()])
+  }
+  if (!n) throw new Error('沒有讀到影格')
+  const meanDiff = {}, psnr = {}
+  PLANES.forEach((name, k) => {
+    const samples = counts[k] * n
+    meanDiff[name] = +(acc[k].sum / samples).toFixed(3)
+    const mse = acc[k].sq / samples
+    psnr[name] = mse ? +(10 * Math.log10(1023 * 1023 / mse)).toFixed(2) : null // null 表示完全相同
+  })
+  const N = Y.n
+  const mx = Y.sx / N, my = Y.sy / N
+  const varRef = Y.sxx / N - mx * mx
+  const gain = varRef > 0 ? (Y.sxy / N - mx * my) / varRef : null
+  const alignment = n >= 2 ? { same: +(al.same / n).toFixed(3), prevRef: +(al.prevRef / (n - 1)).toFixed(3), nextRef: +(al.nextRef / (n - 1)).toFixed(3) } : null
+  return { frames: n, meanDiff, psnr, varRefY: +varRef.toFixed(3), gainY: gain === null ? null : +gain.toFixed(4), alignment }
+}
+
+// 解碼速度：與 probe-video 相同做法（含 hwdownload，硬解失敗不會無聲退回軟解）
+function decodeBench(out, fps, hw) {
+  const m = measure(FFMPEG, ['-v', 'error', '-nostats', '-progress', 'pipe:1', '-noautorotate', ...(hw ? ['-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld'] : []),
+    '-i', out, '-map', '0:v:0', ...(hw ? ['-vf', 'hwdownload,format=' + HW_FORMAT] : []), '-fps_mode', 'passthrough', '-f', 'null', '-'])
+  const counts = [...m.stdout.matchAll(/^frame=(\d+)/gm)]
+  const frames = counts.length ? Number(counts[counts.length - 1][1]) : 0
+  const decodeErrors = /error|invalid|corrupt|failed/i.test(m.stderr)
+  return {
+    ok: m.ok && !decodeErrors && frames > 0, frames, decodeErrors, stderrWarning: m.stderr.trim().length > 0,
+    seconds: +m.seconds.toFixed(3), cpuSeconds: m.cpuSeconds === null ? null : +m.cpuSeconds.toFixed(3), speed: +(frames / m.seconds / fps).toFixed(2),
+  }
+}
+
+async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) {
+  const out = path.join(outDir, `${String(idx).padStart(3, '0')}_${path.parse(file).name}.${v.key}.mov`)
+  const tc = transcode(file, out, src, W, H, v.profile)
+  const result = { name: v.name, transcode: { ok: tc.ok, seconds: +tc.seconds.toFixed(3), cpuSeconds: tc.cpuSeconds === null ? null : +tc.cpuSeconds.toFixed(3) } }
+  if (!tc.ok) return { ...result, verdict: 'FAIL', pass: false, reasons: ['轉檔失敗'], notes: [] }
+  const frames = parseInt(run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', out]).stdout, 10)
+  result.transcode.speed = +(frames / fps / tc.seconds).toFixed(2)
+  result.sizeMBPerMin = +((fs.statSync(out).size / 2 ** 20) / (frames / fps / 60)).toFixed(1)
+  result.frames = frames
+  const reasons = [] // 失敗原因（與內容無關的檢查，以及平面平均差）
+  const notes = [] // 無法判定的原因
+  if (frames !== expected) reasons.push(`影格數 ${frames}，預期 ${expected}`)
+  // 色彩標記：只記資訊，不進判定
+  const pr = probe(out, ['-select_streams', 'v:0', '-show_entries', 'stream=color_range,color_space,color_transfer,color_primaries'])
+  const declaredKeys = TAGS.map(([k]) => k).filter(k => declared(src[k]))
+  const lost = declaredKeys.filter(k => pr[k] !== src[k])
+  // 只記資訊，不進判定：ProRes MOV 不記錄 color_range，primaries／transfer／matrix 須三者俱全才寫入 colr
+  result.tags = { declared: Object.fromEntries(declaredKeys.map(k => [k, src[k]])), preserved: lost.length === 0, lost,
+    note: '代理檔不一定保留原檔標記（ProRes MOV 限制）；App 必須讀取原檔的色彩標記' }
+  // 色階與時間對齊：代理檔 vs 同濾鏡處理的原檔（同一時間窗、--noautorotate）
+  try {
+    const lv = await levels(['-noautorotate', ...win, '-i', file, '-map', '0:v:0', '-vf', filt(W, H)], ['-noautorotate', '-i', out, '-map', '0:v:0'], W, H)
+    const flat = lv.varRefY < FLAT_VAR
+    result.levels = { meanDiff: lv.meanDiff, psnr: lv.psnr, varRefY: lv.varRefY, gainY: lv.gainY, alignment: lv.alignment, flat }
+    if (lv.frames !== expected) reasons.push(`比對影格 ${lv.frames}，預期 ${expected}`)
+    PLANES.forEach(p => { if (Math.abs(lv.meanDiff[p]) > MAX_MEAN_DIFF) reasons.push(`${p} 平均差 ${lv.meanDiff[p]} 碼值，超過 ${MAX_MEAN_DIFF}`) })
+    if (flat) {
+      notes.push(`影像接近平面（Y 變異 ${lv.varRefY} < ${FLAT_VAR}），增益與時間對齊無法判定`)
+    } else {
+      if (lv.gainY === null || lv.gainY < GAIN_MIN || lv.gainY > GAIN_MAX) reasons.push(`Y 增益 ${lv.gainY}，須在 ${GAIN_MIN}–${GAIN_MAX}`)
+      const a = lv.alignment
+      if (a && Math.min(a.prevRef, a.nextRef) < 0.8 * a.same) reasons.push(`時間偏移：Y 同幀差 ${a.same}，相鄰幀差 ${a.prevRef} / ${a.nextRef}`)
+    }
+  } catch (e) { reasons.push('色階比對失敗：' + e.message) }
+  // 解碼速度：取成功路徑中最快者（與 probe-video 一致）
+  const benches = { software: decodeBench(out, fps, false) }
+  if (os.platform() === 'darwin') benches.videotoolbox = decodeBench(out, fps, true)
+  result.decode = benches
+  const speeds = Object.values(benches).filter(b => b.ok).map(b => b.speed)
+  const best = speeds.length ? Math.max(...speeds) : 0
+  result.decode.bestSpeed = best
+  if (!(best >= MIN_SPEED)) reasons.push(`代理檔解碼 ${best}x，未達 ${MIN_SPEED}x`)
+  if (!KEEP) fs.rmSync(out, { force: true }) // 代理檔在 --keep 時保留於 media/proxy/，否則隨暫存資料夾刪除
+  const verdict = reasons.length ? 'FAIL' : notes.length ? 'UNDETERMINED' : 'PASS'
+  return { ...result, verdict, pass: verdict === 'PASS', reasons, notes }
+}
+
+const LABEL = { PASS: 'PASS', FAIL: 'FAIL', UNDETERMINED: '無法判定' }
+
+async function main() {
+  const outDir = KEEP ? path.join(__dirname, '..', 'media', 'proxy') : fs.mkdtempSync(path.join(os.tmpdir(), 'p0-proxy-'))
+  if (!KEEP) tempDir = outDir
+  fs.mkdirSync(outDir, { recursive: true })
+  const results = []
+  try {
+    let idx = 0
+    // 略過 media/proxy（本工具的輸出），避免把代理檔當成原檔
+    const list = files(inputs, /\.(mp4|mov|mxf|mkv|webm|m4v|avi|mts|m2ts)$/i).filter(f => !/[\\/]media[\\/]proxy[\\/]/.test(f))
+    for (const file of list) {
+      idx++
+      const name = path.basename(file)
+      const s = probe(file, ['-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,color_range,color_space,color_transfer,color_primaries'])
+      const fps = rate(s.avg_frame_rate) || rate(s.r_frame_rate)
+      if (!s.pix_fmt || !(fps > 0)) { results.push({ file: name, verdict: 'FAIL', pass: false, error: 'FFmpeg 無法讀取' }); console.log('FAIL', name, 'FFmpeg 無法讀取'); continue }
+      const expected = countDecoded(file)
+      const W = half(Number(s.width)), H = half(Number(s.height))
+      const entry = { file: name, source: { codec: s.codec_name, pix_fmt: s.pix_fmt, width: Number(s.width), height: Number(s.height), fps: +fps.toFixed(3), tags: Object.fromEntries(TAGS.map(([k]) => k).filter(k => declared(s[k])).map(k => [k, s[k]])) }, proxy: { width: W, height: H }, expectedFrames: expected, window: FULL ? '全長' : `前 ${SECONDS} 秒` }
+      entry.variants = []
+      for (const v of VARIANTS) {
+        const r = await checkVariant(file, s, idx, v, outDir, { W, H, fps, expected })
+        entry.variants.push(r)
+        const lv = r.levels, dec = r.decode
+        const psnrY = lv ? (lv.psnr.Y === null ? '無差異' : lv.psnr.Y) : '—'
+        console.log(`${LABEL[r.verdict]} ${name}  ${v.name} ${W}x${H}  轉檔 ${r.transcode.speed ?? '—'}x（CPU ${r.transcode.cpuSeconds ?? '未量到'} s）  ${r.sizeMBPerMin ?? '—'} MB/分  影格 ${r.frames ?? '—'}/${expected}  ` +
+          `平均差 Y ${lv ? lv.meanDiff.Y : '—'} / Cb ${lv ? lv.meanDiff.Cb : '—'} / Cr ${lv ? lv.meanDiff.Cr : '—'} 碼值  增益 ${lv ? lv.gainY : '—'}  PSNR Y ${psnrY} dB  解碼 ${dec ? dec.bestSpeed : '—'}x`)
+        r.reasons.forEach(t => console.log('     原因：' + t))
+        r.notes.forEach(t => console.log('     註：' + t))
+      }
+      entry.pass = entry.variants.every(v => v.pass)
+      entry.verdict = entry.variants.some(v => v.verdict === 'FAIL') ? 'FAIL' : entry.variants.some(v => v.verdict === 'UNDETERMINED') ? 'UNDETERMINED' : 'PASS'
+      results.push(entry)
+    }
+  } finally {
+    cleanup()
+  }
+  if (!results.length) console.log('沒有找到影片檔')
+  else console.log('\n注意：代理檔遺失的色彩標記不影響判定。App 必須從原檔讀取色彩標記，不可從代理檔讀取。')
+  if (KEEP) console.log('--keep：代理檔保留於 media/proxy/，同名檔案會被覆寫。')
+  save('proxy.json', { ffmpeg: version, benchmark: `半解析度 ProRes 代理檔（${FULL ? '全長' : `前 ${SECONDS} 秒`}）；判定：影格數、時間對齊、平均差 ≤ ${MAX_MEAN_DIFF} 碼值、Y 增益 ${GAIN_MIN}–${GAIN_MAX}、解碼 ≥ ${MIN_SPEED}x；色彩標記遺失只記為資訊；轉檔速度只記錄`, keep: KEEP, results })
+}
+main().catch(e => { cleanup(); console.error('錯誤：' + e.message); process.exit(1) })
