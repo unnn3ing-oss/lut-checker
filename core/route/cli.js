@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 'use strict'
-// 用法：node route/cli.js [--fresh] <影片檔或資料夾>…
+// 用法：node core/route/cli.js [--fresh] <影片檔或資料夾>…
 // --fresh：略過判斷紀錄，重新測速（結果仍會寫入紀錄）。
 // 環境變數：ROUTE_FORCE=proxy 強制走代理檔路徑（測試用，不讀也不寫判斷紀錄）；FFMPEG／FFPROBE 指定執行檔。
-// 結果寫入 p0/results/route.json，不含絕對路徑。代理檔實際位置只印在終端機。
+// 結果寫入 core/results/route.json，不含絕對路徑。代理檔實際位置只印在終端機。
 const fs = require('fs'), path = require('path')
 const { spawnSync } = require('child_process')
 const { route, defaultCacheDir, cleanLeftovers, HW_MIN_SPEED, SW_MIN_SPEED } = require('./route')
+// 中斷時結束子行程並刪除轉檔暫存檔（不留下 partial 檔）
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(sig, () => { require('./route').shutdown(); process.exit(code) })
+}
 
 const RESULTS = path.join(__dirname, '..', 'results')
 const EXT = /\.(mp4|mov|mxf|mkv|webm|m4v|avi|mts|m2ts)$/i
@@ -58,7 +62,7 @@ async function main() {
     const twice = r.runs ? `（兩次 硬 ${r.runs.map(x => x.hw ?? '—').join('/')} 軟 ${r.runs.map(x => x.sw ?? '—').join('/')}）` : ''
     const spText = `硬解 ${sp.hw ?? '—'}x / 軟解 ${sp.sw ?? '—'}x${twice}`
     const proxyText = r.proxy ? `${r.proxy.path}${r.proxy.reused ? '（沿用快取）' : ''}` : '—'
-    const mode = { 'direct-hw': '直接播放（硬解）', 'direct-sw': '直接播放（軟解）', proxy: '代理檔', fallback: '退回原檔', unsupported: '不支援' }[r.mode]
+    const mode = { 'direct-hw': '直接播放（硬解）', 'direct-sw': '直接播放（軟解）', proxy: '代理檔', fallback: '退回原檔', unsupported: '不支援', cancelled: '已取消' }[r.mode]
     const tag = (r.decisionCached ? '  沿用判斷' : '') + (r.remeasured ? '  量兩次' : '')
     console.log(`${name}  ${mode}${tag}  ${r.reason}  ${spText}  耗時 ${r.seconds}s  代理檔：${proxyText}`)
     if (r.decodeWarning) console.log('  ⚠ 解碼時有警告輸出（影格數正確，檔案可能有損壞）')

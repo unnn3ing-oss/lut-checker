@@ -1,0 +1,13 @@
+{
+  "name": "colorgradelab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ColorGradeLab 桌面應用程式（匯入、判斷播放路線、代理檔管理）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.8.2"
+  }
+}

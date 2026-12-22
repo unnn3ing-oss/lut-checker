@@ -113,18 +113,20 @@ node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full] [--lt]
 - RAW 判定：PASS 只代表「可開啟＋速度」，黑位、線性、色彩未驗證。速度門檻只適用於 44 MP 以上的檔案；較小的檔案只記錄時間。
 - 結果 JSON 會寫在 `p0/results/`，見下方「樣片」一節的隱私提醒。
 
-## 播放路由（`route/`）
+## 播放路由（`core/route/`）
+
+播放路由已移到 `core/route/`（產品核心，見 `core/engine.js`）。以下指令與結果位置都以 `core/` 為準；`p0/results/` 不再存放路由結果。
 
 決定每個檔案要直接播原檔（硬解或軟解），還是先建立半解析度代理檔。模組只用 Node 內建模組，不依賴 Electron。
 
 ```sh
-node --test route/route.test.js                 # 單元測試（決策函式、轉檔參數、快取鍵）
-node route/cli.js <檔案或資料夾>…               # 每個檔案印一行，結果寫入 results/route.json
-ROUTE_FORCE=proxy node route/cli.js <…>        # 強制走代理檔路徑（機器太快或太慢時測試用）
-node route/cli.js --fresh <…>                  # 略過判斷紀錄，重新測速
+node --test core/route/route.test.js core/route/route-core.test.js core/engine.test.js   # 單元與整合測試
+node core/route/cli.js <檔案或資料夾>…         # 每個檔案印一行，結果寫入 core/results/route.json
+ROUTE_FORCE=proxy node core/route/cli.js <…>  # 強制走代理檔路徑（機器太快或太慢時測試用）
+node core/route/cli.js --fresh <…>            # 略過判斷紀錄，重新測速
 ```
 
-- 門檻：硬解 ≥ 1.5 倍、軟解 ≥ 2 倍影格率（`route/route.js` 的 `HW_MIN_SPEED`、`SW_MIN_SPEED`）。測速只解前 3 秒。
+- 門檻：硬解 ≥ 1.5 倍、軟解 ≥ 2 倍影格率（`core/route/route.js` 的 `HW_MIN_SPEED`、`SW_MIN_SPEED`）。測速只解前 3 秒。
 - 代理檔寫入使用者快取資料夾（macOS 為 `~/Library/Caches/ColorGradeLab/proxy`，其他為 `$XDG_CACHE_HOME` 或 `~/.cache`），不放在原檔旁邊。先寫暫存檔，影格數與來源相同才改名；失敗會刪除暫存檔並退回原檔（`mode: "fallback"`）。
 - 快取鍵為真實路徑、大小、修改時間與編碼設定；命中時不重新轉檔。
 - 判斷紀錄（`*.decision.json`）與代理檔放在同一快取資料夾，鍵為真實路徑、大小、修改時間、判斷規則版本、門檻與 ffmpeg 版本。再次開啟同一檔案時直接沿用判斷（結果標示「沿用判斷」，約 0.1 秒），代理檔若被刪掉會重建。`fallback` 與 `unsupported` 不寫入紀錄；強制走代理檔的結果也不寫入。紀錄損壞時忽略並重新測速。

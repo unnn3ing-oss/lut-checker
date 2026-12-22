@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ColorGradeLab</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<svg class="sprite" width="0" height="0" aria-hidden="true">
+  <symbol id="i-import" viewBox="0 0 16 16"><path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M2.5 10.5V13.5h11V10.5"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h6.5"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></symbol>
+  <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.2v3.6M8 5v.1"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.6 14 13H2z"/><path d="M8 6.6v2.8M8 11.2v.1"/></symbol>
+</svg>
+
+<div class="app" id="app">
+  <header class="hdr" data-panel="header">
+    <div class="logo"><span class="ring" aria-hidden="true"></span><span>ColorGradeLab</span></div>
+    <span class="sep" aria-hidden="true"></span>
+    <button type="button" class="btn btn--pri" data-act="import"><svg class="ic" aria-hidden="true"><use href="#i-import"/></svg><span>匯入檔案</span></button>
+    <span class="grow"></span>
+    <button type="button" class="btn btn--out" id="qBtn" data-act="queue" aria-expanded="false" aria-controls="qPanel">
+      <svg class="ic" aria-hidden="true"><use href="#i-queue"/></svg>
+      <span>背景佇列</span>
+      <span class="qsum" id="qSum">沒有背景工作</span>
+      <span class="count" id="qCount">0</span>
+    </button>
+    <div class="popover" id="qPanel" data-panel="queue" role="region" aria-label="背景佇列" hidden>
+      <div class="pop-h">背景佇列</div>
+      <ul class="qlist" id="qList"></ul>
+    </div>
+  </header>
+
+  <div class="body">
+    <aside class="rail" aria-label="素材清單" data-panel="list">
+      <div class="rail-h"><span>素材</span><span class="muted" id="railCount">0 項</span></div>
+      <ul class="rail-list" id="list"></ul>
+      <div class="dropmini">拖放檔案到這裡新增</div>
+    </aside>
+
+    <main class="main">
+      <div class="tb">
+        <span class="tb-name" id="tbName">未選取素材</span>
+        <span class="chip" id="tbChip" hidden><i class="dot" id="tbDot"></i><span id="tbState"></span></span>
+        <span class="grow"></span>
+      </div>
+      <section class="viewer" id="viewer" data-panel="viewer" aria-label="檢視區">
+        <div class="stage" id="stageWrap" hidden><canvas id="stage" aria-hidden="true"></canvas></div>
+        <div class="badge" id="badge" hidden></div>
+        <div class="ph" id="ph" hidden>靜態畫格（非色彩基準）</div>
+        <div class="msg" id="msgCard" hidden></div>
+        <div class="empty" id="empty">
+          <div class="empty-box">
+            <h1 class="h1">匯入素材開始調色</h1>
+            <p>支援 XAVC 影片與 RAW 照片。影片會先量測解碼速度，必要時建立半解析度代理檔；原檔不會被改動。</p>
+            <div class="drop-big">
+              <svg class="ic" aria-hidden="true"><use href="#i-import"/></svg>
+              <span>把檔案拖放到這裡</span>
+              <small>或使用下方按鈕選擇檔案</small>
+            </div>
+            <div class="warnbox" id="toolWarn" role="alert" hidden><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg><span id="toolWarnText"></span></div>
+            <div class="empty-acts">
+              <button type="button" class="btn btn--pri" data-act="import">匯入檔案</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="vnote"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg><span>匯出一律使用原檔。代理檔只用於預覽。</span></div>
+    </main>
+
+    <aside class="insp" id="insp" data-panel="insp" aria-label="檔案資訊"></aside>
+  </div>
+
+  <footer class="ftr"><span id="fSum"></span><span class="grow"></span><span>代理檔存於本機快取，不寫入原檔旁</span></footer>
+
+  <div class="sr-only" role="status" id="live"></div>
+
+  <div class="scrim" id="scrim" hidden>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT" id="dlg" data-panel="dlg">
+      <h2 class="h1" id="dlgT">刪除代理檔？</h2>
+      <p id="dlgB"></p>
+      <div class="dlg-acts">
+        <button type="button" class="btn btn--out" data-act="dlg-cancel">取消</button>
+        <button type="button" class="btn btn--danger" data-act="dlg-confirm">刪除代理檔</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="renderer.js"></script>
+</body>
+</html>
