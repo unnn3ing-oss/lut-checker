@@ -46,8 +46,9 @@ ipc 硬解的延遲 P99：H.264 24.7 ms、HEVC 16.5 ms（一格是 41.7 ms）。
 | 格式 | 軟解 | VideoToolbox |
 |---|---|---|
 | XAVC HS（HEVC，23.976p） | 1.93x，CPU 31 s | 2.45x，CPU 1.14 s |
-| XAVC S（H.264，29.97p） | 1.83x，CPU 29.22 s | 不支援或失敗（原因待查） |
+| XAVC S（H.264，29.97p） | 1.83x，CPU 29.22 s | 失敗：`hardware accelerator failed to decode picture` |
 
 - HEVC 的 CPU 時間大幅下降，判定為晶片硬解（推論）。
-- H.264 4:2:2 的合成片段先前走硬解路徑通過，實拍 XAVC S 卻失敗，差異原因未確認。
+- XAVC S：VideoToolbox 開得了工作階段，但每張畫面解碼失敗。推論是 M1 不支援這種 H.264 4:2:2 10-bit 硬解，只能軟解或做代理。
+- H.264 4:2:2 的合成片段（全 I 幀）先前走硬解路徑通過，兩者差異原因未確認。
 - XAVC S-I 尚未測。

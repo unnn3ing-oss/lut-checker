@@ -54,7 +54,7 @@ RAW 預覽分兩段：先顯示檔案內嵌 JPEG（標示「相機內嵌預覽�
 | Swift／Metal | 寬 | 最高 | 僅 macOS | 放棄現有網頁程式與 Windows |
 | Tauri | 寬 | 中 | macOS、Windows | 大影格傳輸是瓶頸 |
 
-**定案：Electron，先出 macOS 版。** 最低基準規格為 Apple M1／16 GB。M1 對部分 4:2:2 格式可能只能軟解，無風扇機型長時間播放可能降頻；兩者都要在 P0 實測。為了之後支援 Windows，從一開始遵守：
+**定案：Electron，先出 macOS 版。** 最低基準規格為 Apple M1／16 GB。M1 對部分 4:2:2 格式可能只能軟解，無風扇機型長時間播放可能降頻；兩者都要在 P0 實測。已確認：實拍 XAVC S（H.264 4:2:2 10-bit）在 M1 上無法走 VideoToolbox，需軟解或代理（見 `p0/RESULTS.md`）。為了之後支援 Windows，從一開始遵守：
 
 - 色彩核心、調色文件、介面不依賴 macOS 專屬 API；平台差異只放在解碼與打包層。
 - 解碼以 LibRaw、FFmpeg 為共同路徑；系統解碼（VideoToolbox 等）是可替換的加速層。
