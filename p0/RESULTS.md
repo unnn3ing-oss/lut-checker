@@ -49,6 +49,6 @@ ipc 硬解的延遲 P99：H.264 24.7 ms、HEVC 16.5 ms（一格是 41.7 ms）。
 | XAVC S（H.264，29.97p） | 1.83x，CPU 29.22 s | 失敗：`hardware accelerator failed to decode picture` |
 
 - HEVC 的 CPU 時間大幅下降，判定為晶片硬解（推論）。
-- XAVC S：VideoToolbox 開得了工作階段，但每張畫面解碼失敗。推論是 M1 不支援這種 H.264 4:2:2 10-bit 硬解，只能軟解或做代理。
+- XAVC S：VideoToolbox 開得了工作階段，但每張畫面解碼失敗。只證明 FFmpeg 的路徑失敗；是否為晶片限制，要用 Apple 原生解碼再測。
 - H.264 4:2:2 的合成片段（全 I 幀）先前走硬解路徑通過，兩者差異原因未確認。
 - XAVC S-I 尚未測。
