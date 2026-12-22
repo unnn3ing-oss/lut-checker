@@ -87,7 +87,8 @@ node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full] [--lt]
 - 預設只做前 10 秒；`--full` 做全長並複製音訊。`--lt` 加測 LT。`--keep` 把代理檔保留在 `p0/media/proxy/`（已列入 `.gitignore`），同名檔案會被覆寫。掃描資料夾時會略過 `media/proxy/`。
 - 變體：macOS 上有 `Proxy (Apple)`（`prores_videotoolbox`，`-allow_sw 1`，輸入 p210le）與 `Proxy (prores_ks)` 兩者對照；其他平台只有 prores_ks。`--lt` 時 LT 也各測一次。
 - Apple 變體先試 VideoToolbox 硬解；若 FFmpeg 有 stderr 輸出、非零結束，或影格數不符，就改用軟解重做。結果的 `transcode.decodePath` 與 `attempts` 記錄實際路徑，輸出行的「讀取」欄也會顯示。參考影像一律為軟解。
-- Apple 編碼器的色彩範圍沒有被濾鏡轉換：若編碼器把全範圍（pc）壓成 tv，色階比對會 FAIL，不會默默通過。
+- Apple 變體的全範圍處理：實機上全範圍（pc）來源經 VideoToolbox 會被抬高約 +64 碼值。因此 Apple 變體只把標記改為 tv（`setparams=range=tv`，像素不動），不傳 `-color_range`。結果的 `tags.rangeRelabel` 會記錄來源 pc、代理檔 tv。外部播放器會把這個代理檔當成 tv 顯示，**App 必須使用原檔的 range**。未宣告 range 的來源不補 tv 標記。
+- 色階比對仍以原檔為參考，所以若 Apple 編碼器改動像素，會 FAIL，不會默默通過。
 - 代理檔只做縮放（area），不做色彩或範圍轉換，只帶原檔有宣告的色彩標記。
 - 判定（10-bit 碼值，以同一時間窗、`-noautorotate` 解碼的原檔為基準）：
   - 影格數與來源在同一時間窗內解碼出的影格數相同。

@@ -80,10 +80,14 @@ function transcodeOnce(file, out, src, W, H, v, hw) {
     return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, '-noautorotate', '-i', file, ...map, '-vf', filt(W, H) + tags, '-fps_mode', 'passthrough',
       '-c:v', 'prores_ks', '-profile:v', String(v.profile), '-vendor', 'apl0', '-pix_fmt', PIX, ...range, '-y', out])
   }
+  // Apple 變體：實機上全範圍（pc）來源經 VideoToolbox 會被抬高約 +64 碼值。改為只改標記、不改像素：
+  // 濾鏡 setparams=range=tv（僅標記）並且不傳 -color_range。代理檔的 range 標記因此與 pc 來源不同（見 tags.lost）。
   const enc = VT_SIM ? ['-c:v', 'prores_ks', '-profile:v', v.profile === 'lt' ? '1' : '0', '-vendor', 'apl0', '-pix_fmt', PIX]
     : ['-c:v', 'prores_videotoolbox', '-profile:v', v.profile, '-allow_sw', '1']
+  // 只有來源宣告了 range 才改標記（未宣告的來源不替它補上 tv 標記）
+  const vf = filt(W, H) + ',format=p210le' + (declared(src.color_range) ? ',setparams=range=tv' : '') + tags
   return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, ...(hw ? ['-hwaccel', 'videotoolbox'] : []), '-noautorotate', '-i', file, ...map,
-    '-vf', filt(W, H) + ',format=p210le' + tags, '-fps_mode', 'passthrough', ...enc, ...range, '-y', out])
+    '-vf', vf, '-fps_mode', 'passthrough', ...enc, '-y', out])
 }
 
 // 逐幀讀取解碼後的原始影格（10-bit 4:2:2），不落地成檔案；結束或出錯時一律殺掉子行程
@@ -201,6 +205,7 @@ async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) 
   const lost = declaredKeys.filter(k => pr[k] !== src[k])
   // 只記資訊，不進判定：ProRes MOV 不記錄 color_range，primaries／transfer／matrix 須三者俱全才寫入 colr
   result.tags = { declared: Object.fromEntries(declaredKeys.map(k => [k, src[k]])), preserved: lost.length === 0, lost,
+    rangeRelabel: v.enc === 'vt' && declared(src.color_range) ? { source: src.color_range, proxy: 'tv', note: 'Apple 變體只改標記為 tv，像素未動；外部播放器會把這個代理檔當成 tv，App 必須使用原檔的 range' } : null,
     note: '代理檔不一定保留原檔標記（ProRes MOV 限制）；App 必須讀取原檔的色彩標記' }
   // 色階與時間對齊：代理檔 vs 同濾鏡處理的原檔（同一時間窗、--noautorotate）
   try {
