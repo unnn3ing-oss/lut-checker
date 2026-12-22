@@ -81,10 +81,13 @@ node scripts/probe-raw.js ~/Pictures/p0-samples
 量實拍影片的半解析度代理檔（ProRes 422 Proxy 與 LT，10-bit 4:2:2；只讀原檔，代理檔寫到暫存資料夾後刪除）。從 `p0/` 執行：
 
 ```bash
-node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full]
+node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full] [--lt]
 ```
 
-- 預設只做前 10 秒；`--full` 做全長並複製音訊。`--keep` 把代理檔保留在 `p0/media/proxy/`（已列入 `.gitignore`），同名檔案會被覆寫。掃描資料夾時會略過 `media/proxy/`。
+- 預設只做前 10 秒；`--full` 做全長並複製音訊。`--lt` 加測 LT。`--keep` 把代理檔保留在 `p0/media/proxy/`（已列入 `.gitignore`），同名檔案會被覆寫。掃描資料夾時會略過 `media/proxy/`。
+- 變體：macOS 上有 `Proxy (Apple)`（`prores_videotoolbox`，`-allow_sw 1`，輸入 p210le）與 `Proxy (prores_ks)` 兩者對照；其他平台只有 prores_ks。`--lt` 時 LT 也各測一次。
+- Apple 變體先試 VideoToolbox 硬解；若 FFmpeg 有 stderr 輸出、非零結束，或影格數不符，就改用軟解重做。結果的 `transcode.decodePath` 與 `attempts` 記錄實際路徑，輸出行的「讀取」欄也會顯示。參考影像一律為軟解。
+- Apple 編碼器的色彩範圍沒有被濾鏡轉換：若編碼器把全範圍（pc）壓成 tv，色階比對會 FAIL，不會默默通過。
 - 代理檔只做縮放（area），不做色彩或範圍轉換，只帶原檔有宣告的色彩標記。
 - 判定（10-bit 碼值，以同一時間窗、`-noautorotate` 解碼的原檔為基準）：
   - 影格數與來源在同一時間窗內解碼出的影格數相同。
@@ -96,6 +99,7 @@ node scripts/probe-proxy.js ~/Movies/p0-samples [--keep] [--full]
   - 增益以 16×16 區塊平均計算，避免逐像素雜訊壓低增益。時間對齊的門檻是相鄰幀差必須不小於同幀差的 0.8 倍。
   - 近乎無雜訊的靜態畫面，即使偏移一幀也量不出來：畫面不變時，同幀與相鄰幀完全相同，對齊檢查無從判斷，因此整體會判為「無法判定」或通過。判定時請用有動態、有雜訊的樣片。
 - 轉檔速度只記錄，不判定。
+- 測試時可設環境變數 `P0_SIM_DARWIN=1`，在 Linux 模擬 darwin 分支：編碼器換成 prores_ks，硬解必定失敗並退回軟解。這只用來驗證流程，不代表 VideoToolbox 的結果。
 - 色彩標記遺失只記為資訊（`tags.lost`），不影響判定。原因是 ProRes MOV 的容器限制：不記錄 `color_range`；primaries、transfer、matrix 須三者俱全才會寫入 colr。**App 必須從原檔讀取色彩標記，不可從代理檔讀取。**
 - 判定依據：色階比對（代理檔對同濾鏡處理的原檔）證明碼值未被轉換；標記只是容器中的中繼資料。
 

@@ -13,9 +13,12 @@ const fs = require('fs'), os = require('os'), path = require('path')
 const { spawn } = require('child_process')
 const { run, need, measure, files, save } = require('./common')
 const FFMPEG = process.env.FFMPEG || 'ffmpeg', FFPROBE = process.env.FFPROBE || 'ffprobe'
-const KEEP = process.argv.includes('--keep'), FULL = process.argv.includes('--full')
+const KEEP = process.argv.includes('--keep'), FULL = process.argv.includes('--full'), LT = process.argv.includes('--lt')
+// 測試用：在 Linux 模擬 darwin 分支。VideoToolbox 編碼器換成 prores_ks；硬解在 Linux 上必定失敗，會走軟解退回。
+const VT_SIM = !!process.env.P0_SIM_DARWIN
+const DARWIN = os.platform() === 'darwin' || VT_SIM
 const inputs = process.argv.slice(2).filter(a => !a.startsWith('--'))
-if (!inputs.length) { console.error('用法：node probe-proxy.js <影片檔或資料夾>… [--keep] [--full]'); process.exit(1) }
+if (!inputs.length) { console.error('用法：node probe-proxy.js <影片檔或資料夾>… [--keep] [--full] [--lt]'); process.exit(1) }
 need(FFMPEG, 'brew install ffmpeg'); need(FFPROBE, 'brew install ffmpeg')
 const version = run(FFMPEG, ['-version']).stdout.split('\n')[0]
 if (!(Number((/version n?(\d+)/.exec(version) || [])[1]) >= 7)) { console.error('需要 FFmpeg 7 以上，目前：' + version); process.exit(1) }
@@ -28,7 +31,12 @@ const GAIN_MIN = 0.98, GAIN_MAX = 1.02
 const FLAT_VAR = 1
 const PIX = 'yuv422p10le'
 const HW_FORMAT = 'p210le' // hwdownload 輸出格式，對應 yuv422p10le
-const VARIANTS = [{ key: 'proxy', name: 'ProRes 422 Proxy', profile: 0 }, { key: 'lt', name: 'ProRes 422 LT', profile: 1 }]
+// 變體：ks = prores_ks（軟體，各平台）；vt = Apple prores_videotoolbox（僅 darwin）。LT 需 --lt。
+const VARIANTS = [
+  ...(DARWIN ? [{ key: 'apple', name: 'Proxy (Apple)', enc: 'vt', profile: 'proxy' }] : []),
+  { key: 'proxy', name: 'Proxy (prores_ks)', enc: 'ks', profile: 0 },
+  ...(LT ? [...(DARWIN ? [{ key: 'apple_lt', name: 'LT (Apple)', enc: 'vt', profile: 'lt' }] : []), { key: 'lt', name: 'LT (prores_ks)', enc: 'ks', profile: 1 }] : []),
+]
 // 色彩標記。primaries／transfer／matrix 由 setparams 寫在影格上（ProRes 編碼器忽略 -color_primaries 等選項）；
 // range 必須用編碼器選項 -color_range 宣告，否則編碼器會把 pc 壓成 tv（實測 Y 平均偏移約 -7 碼值）。
 const TAGS = [['color_primaries', 'color_primaries'], ['color_transfer', 'color_trc'], ['color_space', 'colorspace'], ['color_range', 'color_range']]
@@ -62,12 +70,20 @@ function countDecoded(file) {
   return c.length ? Number(c[c.length - 1][1]) : 0
 }
 
-// 轉檔：只取影像（FULL 時連音訊 copy），fps_mode passthrough 保持影格數與影格率，不自動旋轉
-function transcode(file, out, src, W, H, profile) {
-  const vf = filt(W, H) + tagFilter(src)
+// 單次轉檔。hw = true 時先試 VideoToolbox 硬解（失敗或影格不足由呼叫端改用軟解）。
+// Apple 編碼器需 format=p210le 與 -allow_sw 1；色彩 range 以 -color_range 宣告，不由濾鏡轉換。
+function transcodeOnce(file, out, src, W, H, v, hw) {
+  const tags = tagFilter(src)
   const range = declared(src.color_range) ? ['-color_range', src.color_range] : []
-  return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, '-noautorotate', '-i', file, '-map', '0:v:0', ...(FULL ? ['-map', '0:a?', '-c:a', 'copy'] : []),
-    '-vf', vf, '-fps_mode', 'passthrough', '-c:v', 'prores_ks', '-profile:v', String(profile), '-vendor', 'apl0', '-pix_fmt', PIX, ...range, '-y', out])
+  const map = ['-map', '0:v:0', ...(FULL ? ['-map', '0:a?', '-c:a', 'copy'] : [])]
+  if (v.enc === 'ks') {
+    return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, '-noautorotate', '-i', file, ...map, '-vf', filt(W, H) + tags, '-fps_mode', 'passthrough',
+      '-c:v', 'prores_ks', '-profile:v', String(v.profile), '-vendor', 'apl0', '-pix_fmt', PIX, ...range, '-y', out])
+  }
+  const enc = VT_SIM ? ['-c:v', 'prores_ks', '-profile:v', v.profile === 'lt' ? '1' : '0', '-vendor', 'apl0', '-pix_fmt', PIX]
+    : ['-c:v', 'prores_videotoolbox', '-profile:v', v.profile, '-allow_sw', '1']
+  return measure(FFMPEG, ['-v', 'error', '-nostats', ...win, ...(hw ? ['-hwaccel', 'videotoolbox'] : []), '-noautorotate', '-i', file, ...map,
+    '-vf', filt(W, H) + ',format=p210le' + tags, '-fps_mode', 'passthrough', ...enc, ...range, '-y', out])
 }
 
 // 逐幀讀取解碼後的原始影格（10-bit 4:2:2），不落地成檔案；結束或出錯時一律殺掉子行程
@@ -154,11 +170,26 @@ function decodeBench(out, fps, hw) {
 
 async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) {
   const out = path.join(outDir, `${String(idx).padStart(3, '0')}_${path.parse(file).name}.${v.key}.mov`)
-  const tc = transcode(file, out, src, W, H, v.profile)
-  const result = { name: v.name, transcode: { ok: tc.ok, seconds: +tc.seconds.toFixed(3), cpuSeconds: tc.cpuSeconds === null ? null : +tc.cpuSeconds.toFixed(3) } }
-  if (!tc.ok) return { ...result, verdict: 'FAIL', pass: false, reasons: ['轉檔失敗'], notes: [] }
-  const frames = parseInt(run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', out]).stdout, 10)
-  result.transcode.speed = +(frames / fps / tc.seconds).toFixed(2)
+  // Apple 變體先試硬解；失敗（非零結束、有 stderr 或影格不足）改用軟解。參考影像一律為軟解。
+  const attempts = v.enc === 'vt' ? [true, false] : [false]
+  const log = []
+  let tc = null, frames = NaN, seconds = 0, cpu = 0, cpuOk = true, decodePath = null
+  for (const hw of attempts) {
+    const t = transcodeOnce(file, out, src, W, H, v, hw)
+    const f = t.ok && fs.existsSync(out) ? parseInt(run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', out]).stdout, 10) : NaN
+    const path_ = hw ? 'hardware' : 'software'
+    const warn = t.stderr.trim().length > 0
+    const good = t.ok && !warn && f === expected
+    log.push({ path: path_, ok: good, frames: Number.isNaN(f) ? null : f, seconds: +t.seconds.toFixed(3), stderrWarning: warn })
+    // 只計入實際採用的那次嘗試的時間與 CPU
+    seconds = t.seconds; cpuOk = t.cpuSeconds !== null; cpu = t.cpuSeconds || 0
+    tc = t; frames = f; decodePath = path_
+    if (good || !hw) break // 最後一次的輸出保留，讓後面的檢查給 FAIL
+    fs.rmSync(out, { force: true })
+  }
+  const result = { name: v.name, transcode: { ok: tc.ok && fs.existsSync(out), decodePath, attempts: log, seconds: +seconds.toFixed(3), cpuSeconds: cpuOk ? +cpu.toFixed(3) : null } }
+  if (!result.transcode.ok) return { ...result, verdict: 'FAIL', pass: false, reasons: ['轉檔失敗（未產生輸出）'], notes: [] }
+  result.transcode.speed = +(frames / fps / seconds).toFixed(2)
   result.sizeMBPerMin = +((fs.statSync(out).size / 2 ** 20) / (frames / fps / 60)).toFixed(1)
   result.frames = frames
   const reasons = [] // 失敗原因（與內容無關的檢查，以及平面平均差）
@@ -188,7 +219,7 @@ async function checkVariant(file, src, idx, v, outDir, { W, H, fps, expected }) 
   } catch (e) { reasons.push('色階比對失敗：' + e.message) }
   // 解碼速度：取成功路徑中最快者（與 probe-video 一致）
   const benches = { software: decodeBench(out, fps, false) }
-  if (os.platform() === 'darwin') benches.videotoolbox = decodeBench(out, fps, true)
+  if (DARWIN) benches.videotoolbox = decodeBench(out, fps, true)
   result.decode = benches
   const speeds = Object.values(benches).filter(b => b.ok).map(b => b.speed)
   const best = speeds.length ? Math.max(...speeds) : 0
@@ -225,7 +256,7 @@ async function main() {
         entry.variants.push(r)
         const lv = r.levels, dec = r.decode
         const psnrY = lv ? (lv.psnr.Y === null ? '無差異' : lv.psnr.Y) : '—'
-        console.log(`${LABEL[r.verdict]} ${name}  ${v.name} ${W}x${H}  轉檔 ${r.transcode.speed ?? '—'}x（CPU ${r.transcode.cpuSeconds ?? '未量到'} s）  ${r.sizeMBPerMin ?? '—'} MB/分  影格 ${r.frames ?? '—'}/${expected}  ` +
+        console.log(`${LABEL[r.verdict]} ${name}  ${v.name} ${W}x${H}  轉檔 ${r.transcode.speed ?? '—'}x（CPU ${r.transcode.cpuSeconds ?? '未量到'} s）  讀取 ${r.transcode.decodePath ?? '—'}  ${r.sizeMBPerMin ?? '—'} MB/分  影格 ${r.frames ?? '—'}/${expected}  ` +
           `平均差 Y ${lv ? lv.meanDiff.Y : '—'} / Cb ${lv ? lv.meanDiff.Cb : '—'} / Cr ${lv ? lv.meanDiff.Cr : '—'} 碼值  增益 ${lv ? lv.gainY : '—'}  PSNR Y ${psnrY} dB  解碼 ${dec ? dec.bestSpeed : '—'}x`)
         r.reasons.forEach(t => console.log('     原因：' + t))
         r.notes.forEach(t => console.log('     註：' + t))
