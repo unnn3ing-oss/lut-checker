@@ -5,7 +5,10 @@ const { execFileSync } = require('node:child_process')
 const { app, BrowserWindow, ipcMain, dialog, MessageChannelMain } = require('electron')
 const { createPlayer } = require('../core/player')
 const { GradeBook, rangeOf } = require('./colorcore')
-const { isRawName } = require('../core/photo')
+const { isRawName, targetSize } = require('../core/photo')
+const { Exporter } = require('../core/export')
+const EXPORT_POLICY = require('../core/exportpolicy')
+const crypto = require('crypto')
 
 app.setName('ColorGradeLab')
 
@@ -147,6 +150,134 @@ function checkPaths (paths) {
     return p
   })
 }
+// ---- 照片匯出（一次只能一個）：主程序持有原始解析度的 16-bit 資料；渲染程序分段讀取、調色後分段寫回。
+// 渲染程序只提供 token、列範圍與像素資料，從不提供路徑。
+let exportJob = null
+const SAME_FILE_CI = process.platform === 'darwin' // macOS 預設檔案系統不分大小寫
+
+// 匯出紀錄（本程式寫過的檔案：路徑鍵、大小、修改時間）；存在使用者資料夾，重新啟動後仍有效
+let exportLedger = null
+function ledgerFile () { return path.join(app.getPath('userData'), 'exports-ledger.json') }
+function loadLedger () {
+  if (exportLedger) return exportLedger
+  try { exportLedger = JSON.parse(fs.readFileSync(ledgerFile(), 'utf8')).filter(r => r && r.key) } catch (_) { exportLedger = [] }
+  return exportLedger
+}
+function saveLedger () {
+  try { fs.writeFileSync(ledgerFile(), JSON.stringify(exportLedger || [])) } catch (_) { /* 紀錄失敗不影響匯出，之後同名檔案會被視為既有檔案 */ }
+}
+// 已匯入的原始檔案路徑（所有素材）
+function importedPaths () { return Array.from(enginePaths.values()) }
+function checkExportTarget (chosen, format) {
+  return EXPORT_POLICY.decide({ chosen, format, imported: importedPaths(), ledger: loadLedger(), platform: process.platform })
+}
+
+function exportRelease () { exportJob = null }
+// 中止進行中的匯出（結束程式、渲染程序消失、視窗關閉）：刪除暫存檔，不留下 .part
+function abortExport () {
+  const j = exportJob
+  if (!j) return
+  exportRelease()
+  try { j.exporter.abort() } catch (_) { /* 已結束 */ }
+}
+
+function exportFail (err) {
+  const j = exportJob
+  exportRelease()
+  if (j) { try { j.exporter.abort() } catch (_) { /* 已結束 */ } }
+  throw new Error(err && err.message ? err.message : '匯出失敗')
+}
+
+function requireExportJob (token) {
+  if (!exportJob || exportJob.token !== token) throw new Error('匯出工作已結束')
+  return exportJob
+}
+
+async function exportBegin ({ id, format, quality, size }) {
+  const cid = checkId(id)
+  if (exportJob) throw new Error('已有匯出進行中，請等它完成或取消')
+  if (!clipInfo(cid).photo) throw new Error('這不是照片')
+  if (format !== 'jpeg' && format !== 'tiff16') throw new Error('未知的輸出格式')
+  if (size !== 'original' && size !== 'long2048') throw new Error('未知的尺寸')
+  const q = Number(quality)
+  if (format === 'jpeg' && !(Number.isInteger(q) && q >= 60 && q <= 100)) throw new Error('JPEG 品質必須是 60–100')
+  const src = enginePaths.get(String(cid))
+  if (!src) throw new Error('找不到照片檔案')
+  const ext = format === 'jpeg' ? '.jpg' : '.tif'
+  const defName = path.parse(src).name + '_graded' + ext
+  const filters = format === 'jpeg' ? [{ name: 'JPEG', extensions: ['jpg'] }] : [{ name: 'TIFF', extensions: ['tif'] }]
+  let chosen = process.env.CGL_TEST_EXPORT_PATH
+  if (!(TEST_HOOKS && chosen)) {
+    const r = await dialog.showSaveDialog(win || undefined, { title: '匯出照片', defaultPath: path.join(path.dirname(src), defName), filters })
+    if (r.canceled || !r.filePath) return { cancelled: true }
+    chosen = r.filePath
+  }
+  const check = checkExportTarget(chosen, format)
+  if (!check.ok) throw new Error(check.message)
+  const target = check.target
+  // 原始解析度解碼（主程序持有，渲染程序分段讀取）
+  const data = await requireEngine().photo(cid, { full: true }).catch(err => {
+    throw new Error(err && err.code === 'NEED_LIBRAW' ? '需要安裝 LibRaw（brew install libraw）' : (err && err.message) || '無法解碼此照片')
+  })
+  const dst = targetSize(data.width, data.height, size === 'long2048' ? 2048 : null)
+  const tmp = path.join(path.dirname(target), '.' + path.basename(target) + '.' + crypto.randomBytes(6).toString('hex') + '.part')
+  const token = crypto.randomBytes(8).toString('hex')
+  const exporter = new Exporter({ format, quality: q, srcW: data.width, srcH: data.height, dstW: dst.width, dstH: dst.height, tmpPath: tmp, ffmpeg: process.env.FFMPEG || 'ffmpeg' })
+  exportJob = { token, exporter, data, target, tmp, srcPath: src, format }
+  try {
+    await exporter.open()
+  } catch (err) {
+    exportFail(err)
+  }
+  return { token, width: data.width, height: data.height, dstW: dst.width, dstH: dst.height, format, icc: data.icc || '', warning: data.warning || '' }
+}
+
+function exportRead ({ token, y0, rows, x0 = 0, w }) {
+  const j = requireExportJob(token)
+  const { width, height, codes } = j.data
+  const y = Math.max(0, Math.floor(y0)), n = Math.min(Math.floor(rows), height - y)
+  const x = Math.max(0, Math.floor(x0)), cw = Math.min(Math.floor(w == null ? width : w), width - x)
+  if (!(n > 0) || !(cw > 0)) throw new Error('列範圍錯誤')
+  if (x === 0 && cw === width) return codes.slice(y * width * 3, (y + n) * width * 3) // 整列：複本（經 IPC 傳給渲染程序）
+  const out = new Uint16Array(n * cw * 3)
+  for (let r = 0; r < n; r++) out.set(codes.subarray(((y + r) * width + x) * 3, ((y + r) * width + x + cw) * 3), r * cw * 3)
+  return out
+}
+
+async function exportWrite ({ token, y0, rows, data }) {
+  const j = requireExportJob(token)
+  if (!(data instanceof Uint16Array)) throw new Error('像素資料格式錯誤')
+  try {
+    await j.exporter.pushRows(data, Math.floor(y0), Math.floor(rows))
+  } catch (err) { exportFail(err) }
+  return true
+}
+
+async function exportFinish ({ token }) {
+  const j = requireExportJob(token)
+  let tmp
+  try {
+    tmp = await j.exporter.finish()
+    const again = checkExportTarget(j.target, j.format)
+    if (!again.ok) throw new Error(again.message)
+    fs.renameSync(tmp, j.target)
+    loadLedger()
+    exportLedger = exportLedger.filter(r => r.key !== EXPORT_POLICY.keyOf(j.target, process.platform))
+    exportLedger.push(EXPORT_POLICY.ledgerEntry(j.target, process.platform))
+    saveLedger()
+  } catch (err) { exportFail(err) }
+  exportRelease()
+  return { name: path.basename(j.target) }
+}
+
+function exportCancel ({ token }) {
+  if (!exportJob || exportJob.token !== token) return false
+  const j = exportJob
+  exportRelease()
+  try { j.exporter.abort() } catch (_) { /* 已結束 */ }
+  return true
+}
+
 function requireEngine () {
   if (!engine) throw new Error(engineError || '核心引擎尚未就緒')
   return engine
@@ -303,6 +434,11 @@ function registerIpc () {
       throw new Error(err && err.message ? err.message : '無法讀取照片')
     }
   })
+  handle('export:begin', opts => exportBegin(opts || {}))
+  handle('export:read', opts => exportRead(opts || {}))
+  handle('export:write', opts => exportWrite(opts || {}))
+  handle('export:finish', opts => exportFinish(opts || {}))
+  handle('export:cancel', opts => exportCancel(opts || {}))
   // 切換素材時結束該照片進行中的解碼（不影響之後重新選取）
   handle('photo:cancel', id => {
     requireEngine().cancelPhoto(checkId(id))
@@ -372,7 +508,7 @@ function createWindow () {
   wc.on('did-finish-load', () => {
     if (win && !win.isDestroyed()) wc.postMessage('player:port', null, [openPlayerPort()])
   })
-  wc.on('render-process-gone', () => stopPlayerPort())
+  wc.on('render-process-gone', () => { stopPlayerPort(); abortExport() })
   wc.on('destroyed', () => stopPlayerPort())
   // 不開新視窗、不導覽到其他頁面、不給任何權限。
   wc.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -385,6 +521,7 @@ function createWindow () {
   win.on('closed', () => {
     // 視窗關閉：停止播放（釋放 hold），斷開播放通道
     stopPlayerPort()
+    abortExport()
     win = null
   })
   win.loadFile(path.join(__dirname, 'index.html'))
@@ -400,6 +537,7 @@ function createWindow () {
 // 結束前等待引擎關閉（最多 3 秒），之後才真正離開。
 let quitting = false
 function closeEngineThenQuit (event) {
+  abortExport()
   if (grades) grades.flush()
   if (player) player.stop()
   if (quitting || !engine) return

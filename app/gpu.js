@@ -534,8 +534,24 @@ fn lookup(e: vec3f) -> vec3f {
       return ms
     }
 
+    // 在錯誤範圍內執行一段 GPU 工作（匯出分段用）：驗證錯誤或記憶體不足都會丟出例外，不會靜默失敗
+    async function scoped(fn) {
+      device.pushErrorScope('validation')
+      device.pushErrorScope('out-of-memory')
+      let r
+      try { r = await fn() } catch (err) {
+        await device.popErrorScope(); await device.popErrorScope()
+        throw err
+      }
+      const oom = await device.popErrorScope()
+      const val = await device.popErrorScope()
+      const e = oom || val
+      if (e) throw new Error('GPU 錯誤：' + (e.message || e.constructor.name))
+      return r
+    }
+
     return {
-      setColour, upload, loadRgbForTest, loadPhoto, setGrade, present, readback, readbackFloat, measure,
+      scoped, setColour, upload, loadRgbForTest, loadPhoto, setGrade, present, readback, readbackFloat, measure, destroy: () => device.destroy(),
       hasGrade: () => !!gradePipe, lutKey: () => lutKey, lutN: LUT_N, lutDomain: () => domKey.split(',').map(Number),
       // 診斷：present 的 GPU 時間（毫秒，指數平滑）與來源（timestamp 或 wall）
       stats: () => ({ ms: timing.ms, n: timing.n, bakes: timing.bakes, source: timing.source }),

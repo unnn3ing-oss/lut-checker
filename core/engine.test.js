@@ -396,3 +396,17 @@ test('photoBody8：8-bit 255 對應 255，RAW 線性值經矩陣與 sRGB 編碼�
   assert.ok(Math.abs(raw[0] - 124) <= 1, '約 124，實際 ' + raw[0])
   assert.equal(raw[0], raw[1]); assert.equal(raw[1], raw[2])
 })
+
+test('photo(id, {full: true})：原始解析度不縮放（預覽仍為長邊 2048）', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = tmp('eng-photo-full-')
+  const jpg = ffmake(dir, 'big.jpg', ['-f', 'lavfi', '-i', 'color=c=0x406080:size=3000x2000', '-frames:v', '1'])
+  const e = createEngine({ cacheDir: path.join(dir, 'cache'), probeFn: speedProbe([]) })
+  const [it] = e.add([jpg])
+  await waitFor(e, it.id, x => x.state === 'photo')
+  const full = await e.photo(it.id, { full: true })
+  assert.equal([full.width, full.height].join('x'), '3000x2000')
+  const prev = await e.photo(it.id)
+  assert.equal([prev.width, prev.height].join('x'), '2048x1365')
+  assert.equal(e.cancelPhoto(it.id), false, '沒有進行中的解碼')
+  await e.close()
+})

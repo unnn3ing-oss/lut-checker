@@ -190,6 +190,14 @@
             </div>
             <p class="hint">按住看原始：放開即回到調色結果，也可按住「\」鍵。全部重設只清除曝光、色溫、色調與 LUT，不改變輸入色彩空間的確認狀態。復原快捷鍵：Ctrl/⌘ + Z。</p>
           </section>
+
+          <section class="sec" id="photoExportSec" hidden>
+            <h3>照片匯出</h3>
+            <div class="acts mt0">
+              <button type="button" class="btn btn--pri" id="btnExport">匯出照片</button>
+            </div>
+            <p class="hint" id="exportHint">輸出為 sRGB（內嵌 sRGB 描述檔），不含 EXIF 與 GPS。</p>
+          </section>
         </div>
       </div>
 
@@ -207,6 +215,40 @@
   </div>
 
   <footer class="ftr"><span id="fSum"></span><span class="grow"></span><span>代理檔存於本機快取，不寫入原檔旁</span></footer>
+
+  <div class="scrim" id="expScrim" hidden>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="expT" id="expDlg">
+      <h2 class="h1" id="expT">匯出照片</h2>
+      <fieldset class="exp-fs" id="expFormatBox">
+        <legend>格式</legend>
+        <div class="radios" role="radiogroup" aria-label="輸出格式">
+          <label class="opt"><input type="radio" name="expFmt" value="jpeg" checked><span>JPEG<small>8-bit，適合分享</small></span></label>
+          <label class="opt"><input type="radio" name="expFmt" value="tiff16"><span>TIFF 16-bit<small>無壓縮，保留完整色階</small></span></label>
+        </div>
+      </fieldset>
+      <div id="expQBox" class="exp-row">
+        <label for="expQ">品質 <span class="num" id="expQV">92</span></label>
+        <input type="range" id="expQ" min="60" max="100" step="1" value="92">
+      </div>
+      <fieldset class="exp-fs">
+        <legend>尺寸</legend>
+        <div class="radios" role="radiogroup" aria-label="輸出尺寸">
+          <label class="opt"><input type="radio" name="expSize" value="original" checked><span>原始解析度</span></label>
+          <label class="opt"><input type="radio" name="expSize" value="long2048"><span>長邊 2048<small>面積平均縮小</small></span></label>
+        </div>
+      </fieldset>
+      <p class="hint" id="expNote">色彩：sRGB（內嵌 sRGB 描述檔）。不含 EXIF 與 GPS。</p>
+      <div class="stline" id="expProgBox" hidden>
+        <progress id="expProg" max="100" value="0"></progress>
+        <span class="num" id="expProgText">0%</span>
+      </div>
+      <p class="hint danger" id="expErr" role="alert" hidden></p>
+      <div class="dlg-acts">
+        <button type="button" class="btn btn--out" id="expCancel">取消</button>
+        <button type="button" class="btn btn--pri" id="expGo">匯出…</button>
+      </div>
+    </div>
+  </div>
 
   <div class="sr-only" role="status" id="live"></div>
 

@@ -6,7 +6,7 @@ const { EventEmitter } = require('events')
 const crypto = require('crypto')
 const fs = require('fs'), os = require('os'), path = require('path')
 const { spawn } = require('child_process')
-const { isRawName, parsePpm, exifOrientation, iccDescription, colourWarning, ffmpegPhotoArgs, ffmpegRawScaleArgs, DCRAW_ARGS } = require('./photo')
+const { isRawName, parsePpm, exifOrientation, iccDescription, colourWarning, ffmpegPhotoArgs, ffmpegRawScaleArgs, DCRAW_ARGS, DCRAW_ARGS_FULL } = require('./photo')
 const CS = require('./color/colorspace')
 const { srgbEncode } = require('./color/transfer')
 const { exposureGain, baselineStops } = require('./color/grade')
@@ -102,7 +102,8 @@ const NEED_LIBRAW = '需要安裝 LibRaw（brew install libraw）'
 function tmpDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cgl-photo-')) }
 
 // signal.cancelled 為 true 時不再啟動新的外部程式（已在執行的由 cancelPhoto 結束）
-async function photoDecode(children, file, signal = { cancelled: false }) {
+// full 為 true 時不縮放（原始解析度，匯出用）；預覽為長邊 2048。
+async function photoDecode(children, file, signal = { cancelled: false }, full = false) {
   const alive = () => { if (signal.cancelled) throw coded('CANCELLED', '已取消照片解碼') }
   const tmp = tmpDir()
   try {
@@ -112,13 +113,14 @@ async function photoDecode(children, file, signal = { cancelled: false }) {
       let r = null
       for (const bin of dcrawCandidates()) {
         alive()
-        r = await runBin(children, bin, [...DCRAW_ARGS, name], { cwd: tmp })
+        r = await runBin(children, bin, [...(full ? DCRAW_ARGS_FULL : DCRAW_ARGS), name], { cwd: tmp })
         if (!r.missing) break
       }
       if (r.missing) throw coded('NEED_LIBRAW', NEED_LIBRAW)
       const out = fs.readdirSync(tmp).find(n => n !== name && /\.ppm$/i.test(n))
       if (r.code !== 0 || !out) throw coded('DECODE', '無法解碼此 RAW 檔案')
       alive()
+      if (full) return { ...parsePpm(fs.readFileSync(path.join(tmp, out))), kind: 'raw', icc: null, warning: null }
       const scaled = await runBin(children, FFMPEG, ffmpegRawScaleArgs(path.join(tmp, out)))
       if (scaled.code !== 0 || !scaled.stdout.length) throw coded('DECODE', '無法縮放 RAW 影像')
       return { ...parsePpm(scaled.stdout), kind: 'raw', icc: null, warning: null }
@@ -135,7 +137,7 @@ async function photoDecode(children, file, signal = { cancelled: false }) {
     const orientation = exifOrientation(buf)
     const icc = iccDescription(buf)
     alive()
-    const r = await runBin(children, FFMPEG, ffmpegPhotoArgs(src, orientation))
+    const r = await runBin(children, FFMPEG, ffmpegPhotoArgs(src, orientation, full ? null : 2048))
     if (r.code !== 0 || !r.stdout.length) throw coded('DECODE', '無法解碼此照片')
     return { ...parsePpm(r.stdout), kind: 'srgb', icc, warning: colourWarning(icc) }
   } finally {
@@ -539,31 +541,36 @@ function createEngine(opts = {}) {
     return ffFrame(children, rec.originalPath, { colour: colourOf(rec.source), plain: true })
   }
 
-  // 照片解碼：同一素材同一版本只解一次（frame 與 photo 共用進行中的工作）；只快取最近一張。
+  // 照片解碼：同一素材同一版本只解一次（frame 與 photo 共用進行中的工作）；預覽只快取最近一張。
   // 檔案大小或修改時間改變時視為新版本。cancelPhoto 會結束該素材進行中的解碼（外部程式全部結束）。
-  const photoJobs = new Map() // 素材 id -> { key, kids, cancelled, promise }
+  // 預覽（長邊 2048）與原始解析度（匯出）各自獨立。
+  const photoJobs = new Map() // 工作鍵 -> { key, kids, cancelled, promise }
   let lastPhoto = null
+  const jobKey = (id, full) => String(id) + (full ? ':full' : '')
   function cancelPhoto(id) {
-    const k = String(id)
-    const job = photoJobs.get(k)
-    if (!job) return false
-    job.cancelled = true
-    photoJobs.delete(k)
-    for (const c of job.kids) { c.kill('SIGCONT'); c.kill('SIGKILL') }
-    return true
+    let any = false
+    for (const k of [jobKey(id, false), jobKey(id, true)]) {
+      const job = photoJobs.get(k)
+      if (!job) continue
+      any = true
+      job.cancelled = true
+      photoJobs.delete(k)
+      for (const c of job.kids) { c.kill('SIGCONT'); c.kill('SIGKILL') }
+    }
+    return any
   }
-  function decodeShared(rec) {
+  function decodeShared(rec, full = false) {
     const st = fs.statSync(rec.originalPath)
-    const key = [rec.id, st.size, st.mtimeMs].join('|')
-    const k = String(rec.id)
+    const key = [rec.id, st.size, st.mtimeMs, full ? 'full' : 'preview'].join('|')
+    const k = jobKey(rec.id, full)
     const job = photoJobs.get(k)
     if (job && job.key === key) return job.promise
-    if (job) cancelPhoto(k)
-    if (lastPhoto && lastPhoto.key === key) return Promise.resolve(lastPhoto.data)
+    if (job) { job.cancelled = true; photoJobs.delete(k); for (const c of job.kids) { c.kill('SIGCONT'); c.kill('SIGKILL') } }
+    if (!full && lastPhoto && lastPhoto.key === key) return Promise.resolve(lastPhoto.data)
     const next = { key, kids: new Set(), cancelled: false, promise: null }
-    next.promise = photoDecode(next.kids, rec.originalPath, next).then(data => {
+    next.promise = photoDecode(next.kids, rec.originalPath, next, full).then(data => {
       if (next.cancelled) throw coded('CANCELLED', '已取消照片解碼')
-      lastPhoto = { key, data }
+      if (!full) lastPhoto = { key, data }
       return data
     }, err => {
       throw next.cancelled ? coded('CANCELLED', '已取消照片解碼') : err
@@ -573,10 +580,11 @@ function createEngine(opts = {}) {
     photoJobs.set(k, next)
     return next.promise
   }
-  async function photo(id) {
+  // opts.full：原始解析度（匯出用）；預設為預覽尺寸
+  async function photo(id, opts = {}) {
     const rec = need(id)
     if (!rec.photo) throw coded('NOT_PHOTO', '這不是照片')
-    return decodeShared(rec)
+    return decodeShared(rec, !!opts.full)
   }
 
   function add(paths) {

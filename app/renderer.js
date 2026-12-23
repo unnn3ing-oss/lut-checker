@@ -17,6 +17,7 @@ const sel = () => find(S.selId);
 const isActive = it => ['waiting', 'judging', 'queued', 'transcoding'].includes(it.state);
 const RAW_RE = /\.(arw|dng|cr2|cr3|nef|raf|orf|rw2)$/i;
 const isRaw = it => RAW_RE.test(String(it.name || ''));
+let exportBusy = false, exportCancelReq = false; // 照片匯出狀態（一次只能一個）
 const isJudging = it => it.state === 'waiting' || it.state === 'judging';
 const pct = it => {
   const p = it.progress && Number(it.progress.percent);
@@ -1050,6 +1051,10 @@ function receive (id, kind, seq, view) {
     return send(id, kind, () => api.gradeGet(id, null));
   }
   if (gpu) gpu.setGrade({ params: gp.params || null, luts: gp.luts || null, lutKey: gp.lutKey, lutDomain: gpu.domainFor(view.grade && view.grade.input) });
+  // 匯出用的調色快照（與預覽同一組參數與 LUT）
+  if (gp.lutKey === 'none') S.photo.lutSnap = null;
+  else if (gp.luts) S.photo.lutSnap = { luts: gp.luts, key: gp.lutKey };
+  S.photo.snap = gp.params ? { params: gp.params.slice(), luts: gp.lutKey === 'none' ? null : (S.photo.lutSnap && S.photo.lutSnap.key === gp.lutKey ? S.photo.lutSnap.luts : null), lutKey: gp.lutKey, lutDomain: window.CglGpu.domainFor(view.grade && view.grade.input), id: id } : null;
   GR.g = view.grade;
   GR.canUndo = !!view.canUndo;
   GR.err = gp.error || '';
@@ -1082,6 +1087,131 @@ function pump () {
   GR.queue = null;
   if (q && isCur(q.id)) gSet(q.patch, q.checkpoint, q.kind);
 }
+/* 照片匯出：快照（素材與調色參數）→ 主程序讀取原始解析度 → 分段 GPU 調色（與預覽同一路徑）→ 分段寫回 16-bit → 完成或取消 */
+function exportAvailable (it) {
+  const sn = S.photo.snap;
+  return !!it && it.state === 'photo' && photoReady(it) && !!sn && sameId(sn.id, it.id) && (sn.lutKey === 'none' || !!sn.luts);
+}
+function syncExportForm () {
+  const fmt = (document.querySelector('input[name=expFmt]:checked') || {}).value;
+  $('#expQBox').hidden = fmt !== 'jpeg';
+}
+function setExportProg (pct, text) {
+  $('#expProg').value = Math.max(0, Math.min(100, pct));
+  $('#expProgText').textContent = text;
+}
+// 匯出對話框：焦點限制在對話框內，Escape 關閉（匯出中則要求取消），其餘按鍵不傳到全域快捷鍵。
+let expReturnFocus = null;
+function expFocusables () {
+  return Array.from($('#expDlg').querySelectorAll('button:not([disabled]), input:not([disabled])'))
+    .filter(el => el.offsetParent !== null);
+}
+function expKeyGuard (e) {
+  if ($('#expScrim').hidden) return;
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    if (exportBusy) { if (!$('#expCancel').disabled) $('#expCancel').click(); }
+    else closeExport();
+    return;
+  }
+  if (e.key === 'Tab') {
+    const f = expFocusables();
+    if (f.length) {
+      const first = f[0], last = f[f.length - 1], cur = document.activeElement;
+      const inside = $('#expDlg').contains(cur);
+      if (e.shiftKey && (cur === first || !inside)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (cur === last || !inside)) { e.preventDefault(); first.focus(); }
+    }
+  }
+  // 對話框開啟時，所有按鍵（空白鍵、方向鍵、Ctrl+Z、反斜線等）都不傳到文件層的全域快捷鍵；原生控制項的預設行為照常
+  e.stopPropagation();
+}
+function openExport () {
+  if (exportBusy || !exportAvailable(sel())) return;
+  $('#expErr').hidden = true;
+  $('#expProgBox').hidden = true;
+  syncExportForm();
+  expReturnFocus = document.activeElement;
+  $('#expScrim').hidden = false;
+  // 初始焦點放在格式選項（不是匯出按鈕）：避免空白鍵或 Enter 直接以預設值開始匯出
+  (document.querySelector('input[name=expFmt]:checked') || $('#expGo')).focus();
+}
+function closeExport () {
+  if (exportBusy) return;
+  $('#expScrim').hidden = true;
+  if (expReturnFocus && expReturnFocus.isConnected) expReturnFocus.focus();
+  expReturnFocus = null;
+}
+function exportShowErr (text) {
+  $('#expErr').textContent = text;
+  $('#expErr').hidden = false;
+}
+async function runExport () {
+  const it = sel();
+  if (exportBusy || !exportAvailable(it)) return;
+  const sn = S.photo.snap; // 凍結：之後切換素材或改參數都不影響這次匯出
+  const fmt = document.querySelector('input[name=expFmt]:checked').value;
+  const size = document.querySelector('input[name=expSize]:checked').value;
+  const quality = Number($('#expQ').value);
+  exportBusy = true; exportCancelReq = false;
+  $('#expGo').disabled = true; $('#expErr').hidden = true; $('#expProgBox').hidden = false;
+  setExportProg(0, '準備中…');
+  let token = null, gpu = null;
+  try {
+    const begun = await api.exportBegin({ id: it.id, format: fmt, quality, size });
+    if (begun.cancelled) return;
+    token = begun.token;
+    const W = begun.width, H = begun.height;
+    gpu = await window.CglGpu.create(document.createElement('canvas'), { shaders: S.gpu.shaders });
+    gpu.setGrade({ params: sn.params, luts: sn.luts, lutKey: sn.lutKey, lutDomain: sn.lutDomain });
+    // 欄分塊：每塊最寬 4096 px，所有紋理與緩衝都低於 WebGPU 預設的 8192 上限與 128 MB 綁定上限。
+    // 調色是逐像素的，分塊不影響結果。每塊在錯誤範圍內執行，任何 GPU 錯誤都會中止匯出。
+    const TILE_W = 4096;
+    const tileW = Math.min(W, TILE_W);
+    // 每段至多 2^21 像素：工作群組（64 執行緒）約 32768 個，低於 WebGPU 每維 65535 的上限
+    const rowsPer = Math.max(1, Math.floor(2097152 / tileW));
+    for (let y = 0; y < H; y += rowsPer) {
+      if (exportCancelReq) throw Object.assign(new Error('已取消匯出'), { cancelled: true });
+      const n = Math.min(rowsPer, H - y);
+      const out = new Uint16Array(n * W * 3);
+      for (let x = 0; x < W; x += tileW) {
+        if (exportCancelReq) throw Object.assign(new Error('已取消匯出'), { cancelled: true });
+        const tw = Math.min(tileW, W - x);
+        const codes = await api.exportRead(token, y, n, x, tw);
+        await gpu.scoped(async () => {
+          gpu.loadPhoto(codes, tw, n);
+          await gpu.readback({ mode: 'exact' }); // 調色結果寫入 bufB（與預覽同一個精確路徑；8-bit 結果不使用）
+          const f = await gpu.readbackFloat('graded');
+          for (let i = 0; i < n * tw; i++) {
+            const px = Math.floor(i / tw), col = i - px * tw;
+            const o = (px * W + x + col) * 3;
+            for (let c = 0; c < 3; c++) {
+              const v = Math.round(f[i * 4 + c] * 65535);
+              out[o + c] = v < 0 ? 0 : v > 65535 ? 65535 : v;
+            }
+          }
+        });
+      }
+      await api.exportWrite(token, y, n, out);
+      setExportProg((y + n) / H * 100, Math.round((y + n) / H * 100) + '%');
+    }
+    const done = await api.exportFinish(token);
+    token = null;
+    setExportProg(100, '完成');
+    announce('已匯出照片：' + done.name);
+    $('#expScrim').hidden = true;
+  } catch (err) {
+    if (token) { await api.exportCancel(token).catch(() => {}); token = null; }
+    if (err && err.cancelled) { setExportProg(0, '已取消'); announce('已取消匯出'); }
+    else { exportShowErr(errText(err)); announce('匯出失敗：' + errText(err)); }
+  } finally {
+    if (gpu) { try { gpu.destroy(); } catch (_) { /* 裝置已遺失 */ } }
+    exportBusy = false; exportCancelReq = false;
+    $('#expGo').disabled = false; $('#expCancel').disabled = false;
+    renderGradePanel();
+  }
+}
+
 function gradeMsg (text, tone) { GR.msg = text; GR.tone = tone || ''; GR.err = ''; GR.errKind = ''; renderGradePanel(); }
 
 // 切換素材時讀取該素材的設定（讀取完成前不套用調色）
@@ -1130,6 +1260,9 @@ function renderGradePanel () {
   btn.disabled = !ready || confirmed;
   btn.textContent = confirmed ? '已確認' : '確認輸入色彩空間';
   btn.className = 'btn ' + (confirmed ? 'btn--out' : 'btn--pri');
+  // 照片匯出（照片才顯示）
+  $('#photoExportSec').hidden = !photo;
+  $('#btnExport').disabled = !exportAvailable(it) || exportBusy;
   // 基本調整
   $('#n-shot').disabled = !ready;
   if (document.activeElement !== $('#n-shot')) $('#n-shot').value = g ? g.shot : '';
@@ -1241,6 +1374,12 @@ function bindGrade () {
     gSet({ input: r.value }, true);
     gradeMsg('已改為 ' + INPUT_NAME[r.value] + '，需要重新確認。', 'warn');
   }));
+  $('#btnExport').addEventListener('click', openExport);
+  window.addEventListener('keydown', expKeyGuard, true); // 捕捉階段：先於文件層與元素層的全域快捷鍵
+  $('#expGo').addEventListener('click', runExport);
+  $('#expCancel').addEventListener('click', () => { if (exportBusy) { exportCancelReq = true; $('#expCancel').disabled = true; setExportProg(Number($('#expProg').value), '正在取消…'); } else closeExport(); });
+  $('#expQ').addEventListener('input', e => { $('#expQV').textContent = e.target.value; });
+  $$('input[name=expFmt]').forEach(r => r.addEventListener('change', syncExportForm));
   $('#btnConfirm').addEventListener('click', () => {
     if (!GR.g || GR.g.confirmed) return;
     gSet({ confirmed: true }, true);
@@ -1391,6 +1530,7 @@ window.addEventListener('message', e => {
 async function initGpu () {
   try {
     const shaders = await api.colorShaders();
+    S.gpu.shaders = shaders;
     S.gpu.api = await window.CglGpu.create($('#gpuStage'), { onLost: onGpuLost, shaders });
     S.gpu.ok = true;
     S.gpu.message = '';

@@ -191,8 +191,9 @@ function scaleFilter(maxSide = 2048) {
 }
 
 // 非 RAW 的 ffmpeg 參數：關閉自動旋轉（方向由我們依 EXIF 處理，TIFF／PNG 的 ffmpeg 不會處理），輸出 16-bit PPM。
+// maxSide 為 null 時不縮放（匯出用的原始解析度）。
 function ffmpegPhotoArgs(file, orientation, maxSide = 2048) {
-  const vf = [...(ORIENT_FILTERS[orientation] || []), scaleFilter(maxSide)].join(',')
+  const vf = [...(ORIENT_FILTERS[orientation] || []), ...(maxSide ? [scaleFilter(maxSide)] : [])].join(',') || 'null'
   return ['-v', 'error', '-noautorotate', '-i', file, '-map', '0:v:0', '-frames:v', '1',
     '-vf', vf, '-pix_fmt', 'rgb48be', '-f', 'image2pipe', '-vcodec', 'ppm', 'pipe:1']
 }
@@ -206,8 +207,17 @@ function ffmpegRawScaleArgs(file, maxSide = 2048) {
 // dcraw_emu 參數：-4 線性 16-bit（不自動提亮）、-h 半尺寸、-w 相機白平衡、-o 6 輸出 ACES（AP0，見 core/color 的 raw 輸入）。
 // 輸出寫在 cwd，檔名為「輸入檔名.ppm」。
 const DCRAW_ARGS = ['-4', '-h', '-w', '-o', '6']
+// 原始解析度（匯出用）：不加 -h
+const DCRAW_ARGS_FULL = ['-4', '-w', '-o', '6']
+
+// 輸出尺寸：long 為 null 時維持原尺寸；否則長邊縮到 long（不放大）。預覽與匯出共用同一規則。
+function targetSize(w, h, long = null) {
+  if (!long || Math.max(w, h) <= long) return { width: w, height: h }
+  const s = long / Math.max(w, h)
+  return { width: Math.max(1, Math.round(w * s)), height: Math.max(1, Math.round(h * s)) }
+}
 
 module.exports = {
   isRawName, parsePpm, exifOrientation, iccDescription, colourWarning, ORIENT_FILTERS,
-  scaleFilter, ffmpegPhotoArgs, ffmpegRawScaleArgs, DCRAW_ARGS,
+  scaleFilter, ffmpegPhotoArgs, ffmpegRawScaleArgs, DCRAW_ARGS, DCRAW_ARGS_FULL, targetSize,
 }
