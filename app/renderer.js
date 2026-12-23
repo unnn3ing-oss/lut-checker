@@ -159,6 +159,8 @@ function ensurePhoto (it) {
     S.still.key = ''; // GPU 的輸入緩衝已改為照片，影片靜態畫格需要重新產生
     S.gpu.frameId = it.id;
     S.photo.ready = true;
+    // 上傳後一定要重新繪製：否則若調色設定的回覆比照片先到，之後不會再有繪製，畫面會停在空白
+    presentSoon();
     const c = $('#gpuStage');
     c.width = d.width; c.height = d.height;
     loadGrade();
@@ -264,20 +266,87 @@ function pruneThumbs () {
   }
 }
 
+// 素材多選（批次套用用）：PICK.ids 保存素材編號的字串形式；anchor 為範圍選取的起點。
+const PICK = { ids: new Set(), anchor: null };
+// 清單重繪後把焦點放回同一個選取按鈕（鍵盤操作不會掉到頁面開頭）
+function refocusPick (id) {
+  requestAnimationFrame(() => {
+    const el = Array.from(document.querySelectorAll('#list .pick')).find(x => String(x.dataset.id) === String(id));
+    if (el) el.focus();
+  });
+}
+function pickToggle (id) {
+  const k = String(id);
+  if (PICK.ids.has(k)) PICK.ids.delete(k); else PICK.ids.add(k);
+  PICK.anchor = k;
+  renderAll();
+  refocusPick(id);
+}
+function pickRange (id) {
+  const a = PICK.anchor == null ? -1 : S.items.findIndex(i => sameId(i.id, PICK.anchor));
+  const b = S.items.findIndex(i => sameId(i.id, id));
+  if (b < 0) return;
+  if (a < 0) { PICK.ids.add(String(id)); PICK.anchor = String(id); renderAll(); refocusPick(id); return; }
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  for (let i = lo; i <= hi; i++) PICK.ids.add(String(S.items[i].id));
+  renderAll();
+  refocusPick(id);
+}
+const batchTargets = () => S.items.filter(i => PICK.ids.has(String(i.id)) && !sameId(i.id, S.selId));
+function setDlgMsg (id, text, tone) {
+  const el = $(id);
+  el.textContent = text;
+  el.hidden = !text;
+  el.className = 'hint' + (tone === 'danger' ? ' danger' : '') + (id === '#batchMsg' ? ' pre' : '');
+}
+async function runBatch () {
+  const src = S.selId, targets = batchTargets();
+  if (src == null || !GR.g || !gradeCurrent(find(src)) || !targets.length) return;
+  if (GR.busy) { setDlgMsg('#batchMsg', '請稍候，調色設定仍在更新。', 'danger'); return; }
+  const opts = { exp: $('#bxExp').checked, k: $('#bxK').checked, tint: $('#bxK').checked, lut: $('#bxLut').checked };
+  if (!opts.exp && !opts.k && !opts.lut) return;
+  GR.busy = true;
+  renderGradePanel();
+  try {
+    const res = await api.gradeBatch(src, targets.map(t => t.id), opts, haveKey());
+    const seq = ++GR.seq;
+    receive(src, 'batch', seq, res.view);
+    const lines = [];
+    const done = res.applied.filter(a => a.changed).length, same = res.applied.length - done;
+    lines.push('已套用到 ' + done + ' 項' + (same ? '（另 ' + same + ' 項已與來源相同）' : '') + '。復原一次即可還原整批。');
+    for (const a of res.applied) for (const n of a.notes) lines.push(a.name + '：' + n);
+    for (const k of res.skipped) lines.push('略過 ' + k.name + '：' + k.reason);
+    setDlgMsg('#batchMsg', lines.join('\n'), res.skipped.length || res.applied.some(a => a.notes.length) ? 'warn' : '');
+    announce('已套用到 ' + done + ' 項素材');
+  } catch (err) {
+    setDlgMsg('#batchMsg', errText(err), 'danger');
+    announce('套用失敗：' + errText(err));
+  } finally {
+    GR.busy = false;
+    if (GR.queue) pump();
+    renderGradePanel();
+  }
+}
+
 /* 渲染 */
 function renderList () {
   $('#railCount').textContent = S.items.length + ' 項';
   const ul = $('#list');
   if (!S.items.length) { ul.innerHTML = '<li class="rail-empty">尚未匯入素材</li>'; return; }
   // 縮圖請求在 renderList 結束後才啟動，此時 S.items 已是最新狀態
+  // 已不存在的素材從選取集合移除
+  for (const k of Array.from(PICK.ids)) if (!S.items.some(i => sameId(i.id, k))) PICK.ids.delete(k);
   ul.innerHTML = S.items.map(it => {
-    const l = label(it), cur = sameId(it.id, S.selId);
+    const l = label(it), cur = sameId(it.id, S.selId), picked = PICK.ids.has(String(it.id));
     thumbFor(it);
-    return '<li><button type="button" class="media" data-act="select" data-id="' + esc(it.id) + '"' + (cur ? ' aria-current="true"' : '') + '>' +
+    return '<li class="mrow' + (picked ? ' picked' : '') + '">' +
+      '<button type="button" class="media" data-act="select" data-id="' + esc(it.id) + '"' + (cur ? ' aria-current="true"' : '') + '>' +
       '<span class="thumb"><canvas data-thumb="' + esc(it.id) + '"></canvas></span>' +
       '<span class="mtxt"><span class="mname">' + esc(it.name) + '</span><span class="mmeta">' + esc(mediaMeta(it)) + '</span>' +
       '<span class="mstate"><i class="dot ' + l.tone + '"></i><span>' + esc(l.short) + '</span></span></span>' +
-      '</button></li>';
+      '</button>' +
+      '<button type="button" class="pick" data-act="pick" data-id="' + esc(it.id) + '" aria-pressed="' + (picked ? 'true' : 'false') + '" aria-label="選取 ' + esc(it.name) + '"' + (cur ? ' title="目前素材（作為來源）"' : '') + '></button>' +
+      '</li>';
   }).join('');
   paintThumbs();
   pumpThumbs();
@@ -602,8 +671,10 @@ async function act (name, id) {
     case 'import': return importFiles();
     case 'queue': S.popOpen = !S.popOpen; return renderAll();
     case 'select':
+      PICK.ids.clear(); PICK.anchor = it ? String(it.id) : null; // 一般點選：清除多選，只保留目前素材
       if (it && !sameId(it.id, S.selId)) { stopPlayback(false); S.selId = it.id; S.error = ''; }
       return renderAll();
+    case 'pick': if (it) pickToggle(it.id); return;
     case 'play': togglePlay(); return renderAll();
     case 'step-back': stepFrame(-1); return renderAll();
     case 'step-fwd': stepFrame(1); return renderAll();
@@ -1100,32 +1171,32 @@ function setExportProg (pct, text) {
   $('#expProg').value = Math.max(0, Math.min(100, pct));
   $('#expProgText').textContent = text;
 }
-// 匯出對話框：焦點限制在對話框內，Escape 關閉（匯出中則要求取消），其餘按鍵不傳到全域快捷鍵。
-let expReturnFocus = null;
-function expFocusables () {
-  return Array.from($('#expDlg').querySelectorAll('button:not([disabled]), input:not([disabled])'))
-    .filter(el => el.offsetParent !== null);
+// 對話框共用：焦點限制在對話框內（Tab 循環）、Escape 交給 onEscape、其餘按鍵不傳到全域快捷鍵（原生控制項的預設行為照常）。
+let expReturnFocus = null, lrReturnFocus = null;
+function modalFocusables (dlgSel) {
+  return Array.from($(dlgSel).querySelectorAll('button:not([disabled]), input:not([disabled])')).filter(el => el.offsetParent !== null);
 }
-function expKeyGuard (e) {
-  if ($('#expScrim').hidden) return;
-  if (e.key === 'Escape') {
-    e.preventDefault(); e.stopPropagation();
-    if (exportBusy) { if (!$('#expCancel').disabled) $('#expCancel').click(); }
-    else closeExport();
-    return;
-  }
+function modalKeys (e, scrimSel, dlgSel, onEscape) {
+  if ($(scrimSel).hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onEscape(); return; }
   if (e.key === 'Tab') {
-    const f = expFocusables();
+    const f = modalFocusables(dlgSel);
     if (f.length) {
       const first = f[0], last = f[f.length - 1], cur = document.activeElement;
-      const inside = $('#expDlg').contains(cur);
+      const inside = $(dlgSel).contains(cur);
       if (e.shiftKey && (cur === first || !inside)) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && (cur === last || !inside)) { e.preventDefault(); first.focus(); }
     }
   }
-  // 對話框開啟時，所有按鍵（空白鍵、方向鍵、Ctrl+Z、反斜線等）都不傳到文件層的全域快捷鍵；原生控制項的預設行為照常
   e.stopPropagation();
 }
+function expKeyGuard (e) {
+  modalKeys(e, '#expScrim', '#expDlg', () => {
+    if (exportBusy) { if (!$('#expCancel').disabled) $('#expCancel').click(); }
+    else closeExport();
+  });
+}
+function lrKeyGuard (e) { modalKeys(e, '#lrScrim', '#lrDlg', closeLr); }
 function openExport () {
   if (exportBusy || !exportAvailable(sel())) return;
   $('#expErr').hidden = true;
@@ -1141,6 +1212,41 @@ function closeExport () {
   $('#expScrim').hidden = true;
   if (expReturnFocus && expReturnFocus.isConnected) expReturnFocus.focus();
   expReturnFocus = null;
+}
+function openLr () {
+  const it = sel();
+  if (!it || !GR.g || !gradeCurrent(it)) { gradeMsg('請先選取素材，再建立 LUT。', 'warn'); return; }
+  setDlgMsg('#lrSaveMsg', '', '');
+  setDlgMsg('#lrLoadMsg', '', '');
+  lrReturnFocus = document.activeElement;
+  $('#lrScrim').hidden = false;
+  $('#lrSave').focus();
+}
+function closeLr () {
+  $('#lrScrim').hidden = true;
+  if (lrReturnFocus && lrReturnFocus.isConnected) lrReturnFocus.focus();
+  lrReturnFocus = null;
+}
+async function lrSaveChart () {
+  setDlgMsg('#lrSaveMsg', '正在產生色卡…', '');
+  try {
+    const r = await api.lutChart();
+    setDlgMsg('#lrSaveMsg', r.cancelled ? '' : '已儲存：' + r.name, '');
+  } catch (err) { setDlgMsg('#lrSaveMsg', errText(err), 'danger'); }
+}
+async function lrLoadChart () {
+  const it = sel();
+  if (!it || !GR.g) return;
+  setDlgMsg('#lrLoadMsg', '', '');
+  try {
+    const res = await api.lutFromChart(it.id, haveKey());
+    if (res.cancelled) return;
+    const seq = ++GR.seq;
+    receive(it.id, 'lut', seq, res);
+    closeLr();
+    gradeMsg('已建立 ' + res.lrName + '，並套用為顯示域 LUT。');
+    announce('已建立 LUT：' + res.lrName);
+  } catch (err) { setDlgMsg('#lrLoadMsg', errText(err), 'danger'); }
 }
 function exportShowErr (text) {
   $('#expErr').textContent = text;
@@ -1279,6 +1385,12 @@ function renderGradePanel () {
   // 3D LUT
   const l = g && g.lut;
   $('#btnLoad').disabled = !ready;
+  $('#btnLrLut').disabled = !ready || !g;
+  // 套用到其他素材：有勾選其他素材時才顯示
+  const targets = batchTargets();
+  $('#batchSec').hidden = !targets.length || !g;
+  $('#batchInfo').textContent = '已選 ' + targets.length + ' 項（不含目前素材）。只複製勾選的項目；不會複製輸入色彩空間或拍攝色溫。';
+  $('#btnBatch').disabled = !targets.length || !(($('#bxExp').checked) || ($('#bxK').checked) || ($('#bxLut').checked)) || GR.busy || !ready;
   $('#btnLoad').textContent = l ? '更換 .cube' : '載入 .cube';
   $('#lutBox').hidden = !l;
   const lutErr = $('#lutErr');
@@ -1354,7 +1466,12 @@ function undoGrade () {
   if (!GR.canUndo || !GR.id) return;
   const id = GR.id;
   gradeMsg('已復原上一步', 'ok');
-  gradeCall(id, 'grade', () => api.gradeUndo(id, haveKey()));
+  let skipped = [];
+  gradeCall(id, 'grade', () => api.gradeUndo(id, haveKey()).then(v => { skipped = v.undoSkipped || []; return v; })).then(() => {
+    if (!skipped.length) return;
+    const m = '以下素材在套用後又被修改，未一併還原：' + skipped.join('、');
+    gradeMsg(m, 'warn'); announce(m);
+  });
 }
 function holdOn () { if (!S.raw) { S.raw = true; presentFrame(); renderAll(); } }
 function holdOff () { if (S.raw) { S.raw = false; presentFrame(); renderAll(); } }
@@ -1376,6 +1493,13 @@ function bindGrade () {
   }));
   $('#btnExport').addEventListener('click', openExport);
   window.addEventListener('keydown', expKeyGuard, true); // 捕捉階段：先於文件層與元素層的全域快捷鍵
+  window.addEventListener('keydown', lrKeyGuard, true);
+  $('#btnBatch').addEventListener('click', runBatch);
+  for (const id of ['#bxExp', '#bxK', '#bxLut']) $(id).addEventListener('change', renderGradePanel);
+  $('#btnLrLut').addEventListener('click', openLr);
+  $('#lrSave').addEventListener('click', lrSaveChart);
+  $('#lrLoad').addEventListener('click', lrLoadChart);
+  $('#lrClose').addEventListener('click', closeLr);
   $('#expGo').addEventListener('click', runExport);
   $('#expCancel').addEventListener('click', () => { if (exportBusy) { exportCancelReq = true; $('#expCancel').disabled = true; setExportProg(Number($('#expProg').value), '正在取消…'); } else closeExport(); });
   $('#expQ').addEventListener('input', e => { $('#expQV').textContent = e.target.value; });
@@ -1473,6 +1597,10 @@ document.addEventListener('click', e => {
   if (S.popOpen && !e.target.closest('#qPanel,[data-act="queue"]')) { S.popOpen = false; renderAll(); }
   const b = e.target.closest('[data-act]');
   if (!b || b.disabled) return;
+  if (b.dataset.act === 'select' && (e.shiftKey || e.ctrlKey || e.metaKey)) {
+    if (e.shiftKey) pickRange(b.dataset.id); else pickToggle(b.dataset.id);
+    return;
+  }
   act(b.dataset.act, b.dataset.id);
 });
 document.addEventListener('dragenter', e => { e.preventDefault(); document.body.classList.add('dragging'); });

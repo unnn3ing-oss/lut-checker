@@ -231,3 +231,62 @@ test('generated sRGB profile has the expected size and tag table', () => {
   assert.equal(icc.toString('latin1', 16, 20), 'RGB ')
   assert.equal(icc.toString('latin1', 20, 24), 'XYZ ')
 })
+
+test('Lightroom 色卡往返：未修改的色卡 → 解碼 → .cube 為恆等 LUT', async () => {
+  const E = require('./engine')
+  const chart = H.makeChart()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgl-rt-'))
+  const f = path.join(dir, 'chart.tif')
+  fs.writeFileSync(f, chart.tiff)
+  assert.equal(H.checkLrChartTiff(chart.tiff), null, '色卡本身是 16-bit sRGB')
+  const d = await E.decodeFile(f)
+  assert.equal(d.width, H.CHART.WIDTH)
+  assert.equal(d.height, H.CHART.HEIGHT)
+  const cube = H.chartToCube(d.codes, d.width, d.height)
+  const lines = cube.trim().split('\n').filter(l => /^[0-9.]+ [0-9.]+ [0-9.]+$/.test(l))
+  const N = H.CHART.N
+  assert.equal(lines.length, N * N * N)
+  let worst = 0
+  lines.forEach((l, i) => {
+    const [r, g, b] = l.split(' ').map(Number)
+    const exp = [i % N, Math.floor(i / N) % N, Math.floor(i / (N * N))].map(q => q / (N - 1))
+    worst = Math.max(worst, Math.abs(r - exp[0]), Math.abs(g - exp[1]), Math.abs(b - exp[2]))
+  })
+  assert.ok(worst < 0.002, '最大誤差 ' + worst)
+})
+
+test('Lightroom 色卡檢查：8-bit、非 sRGB 或沒有描述檔都拒絕', () => {
+  const chart = H.makeChart()
+  const px = new Uint16Array(4 * 4 * 3).fill(30000)
+  const noIcc = H.encodeTiff16(px, 4, 4, Buffer.from('not-a-profile'))
+  assert.match(H.checkLrChartTiff(noIcc), /sRGB/)
+  const eight = Buffer.from(chart.tiff)
+  // 把 BitsPerSample 改成 8（第一個通道）
+  const ifd = eight.readUInt32LE(4)
+  for (let i = 0; i < eight.readUInt16LE(ifd); i++) {
+    const e = ifd + 2 + i * 12
+    if (eight.readUInt16LE(e) === 258) { const at = eight.readUInt32LE(e + 8); eight.writeUInt16LE(8, at) }
+  }
+  assert.equal(H.tiffBitsPerSample(eight), 8)
+  assert.match(H.checkLrChartTiff(eight), /16-bit/)
+  assert.match(H.checkLrChartTiff(Buffer.from('PNG?')), /TIFF/)
+})
+
+test('尺寸不符的訊息提醒請勿縮放（裁切、縮放與方向）', () => {
+  const small = new Uint16Array((WIDTH - 10) * (HEIGHT - 10) * 3)
+  assert.throws(() => H.chartToCube(small, WIDTH - 10, HEIGHT - 10), /請勿縮放/)
+  const big = new Uint16Array((WIDTH + 10) * (HEIGHT + 10) * 3)
+  assert.throws(() => H.chartToCube(big, WIDTH + 10, HEIGHT + 10), /請勿縮放或加上邊框/)
+  const rot = new Uint16Array(HEIGHT * WIDTH * 3)
+  assert.throws(() => H.chartToCube(rot, HEIGHT, WIDTH), /旋轉 90°/)
+})
+
+test('損毀的色卡 TIFF 回傳中文說明，不拋出英文例外', () => {
+  const whole = H.makeChart().tiff
+  const cut = whole.subarray(0, 60)
+  const msg = H.checkLrChartTiff(cut)
+  assert.equal(typeof msg, 'string')
+  assert.match(msg, /[\u4e00-\u9fff]/)
+  assert.doesNotThrow(() => H.checkLrChartTiff(Buffer.from('II*\0\xff\xff\xff\xff', 'latin1')))
+  assert.match(H.checkLrChartTiff(Buffer.from('II*\0\xff\xff\xff\xff', 'latin1')), /[\u4e00-\u9fff]/)
+})

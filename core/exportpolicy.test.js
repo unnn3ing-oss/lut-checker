@@ -67,3 +67,36 @@ test('darwin 大小寫不分：同一路徑不同大小寫視為同一檔案', (
   assert.equal(k1, k2)
   assert.equal(r.ok, false)
 })
+
+test('.cube：副檔名固定為 .cube，且不覆寫既有的非本程式檔案', () => {
+  const r = P.decide({ chosen: f('look.txt'), format: 'cube', imported: [] })
+  assert.equal(r.ok, true)
+  assert.equal(path.basename(r.target), 'look.cube')
+  write('taken.cube', 'someone else')
+  const no = P.decide({ chosen: f('taken.cube'), format: 'cube', imported: [] })
+  assert.equal(no.ok, false)
+})
+
+test('commitFile：新檔案用 link 放置；目標已存在時拒絕且保留原檔', () => {
+  const tmp = write('.part1', 'new content')
+  const target = f('fresh-out.tif')
+  P.commitFile(tmp, target)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'new content')
+  assert.equal(fs.existsSync(tmp), false, '暫存檔已移除')
+  const tmp2 = write('.part2', 'replacement')
+  assert.throws(() => P.commitFile(tmp2, target), /不會覆寫/)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'new content', '既有檔案未被覆寫')
+})
+
+test('writeErrorText：系統錯誤不顯示路徑或代碼', () => {
+  const e = Object.assign(new Error("ENOENT: no such file or directory, open '/Users/x/nope/a.tif'"), { code: 'ENOENT' })
+  assert.equal(P.writeErrorText(e), '無法寫入此位置，請確認資料夾存在')
+  assert.equal(P.writeErrorText(Object.assign(new Error('x'), { code: 'ENOSPC' })), '磁碟空間不足，無法寫入')
+  assert.equal(P.writeErrorText(new Error('檔案已存在')), '檔案已存在')
+})
+
+test('資料夾不存在：回傳中文說明，不拋出系統錯誤', () => {
+  const r = P.decide({ chosen: path.join(dir, 'missing-folder', 'x.tif'), format: 'tiff16', imported: [] })
+  assert.equal(r.ok, false)
+  assert.equal(r.message, '無法寫入此位置，請確認資料夾存在')
+})

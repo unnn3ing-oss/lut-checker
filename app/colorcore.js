@@ -20,6 +20,7 @@ const LUT_SPACES = {
 }
 const LUT_MAX_BYTES = 32 * 1024 * 1024
 const HISTORY_MAX = 100
+let batchSeq = 0
 const SAVE_DELAY_MS = 300 // grades.json 延遲寫入；離開程式前會呼叫 flush() 立即寫入
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
@@ -107,6 +108,13 @@ function readLut(file) {
 }
 function loadCube(file) { return readLut(file).lut }
 
+// 色溫的 mired 相對位移：目標素材的色溫 = 來源色溫相對於其拍攝色溫的偏移，套用到目標的拍攝色溫上。
+function relativeK(srcK, srcShot, tgtShot) {
+  const inv = 1 / tgtShot + (1 / srcK - 1 / srcShot)
+  if (!(inv > 0)) return 12000
+  return clamp(1 / inv, 2000, 12000)
+}
+
 // 以路徑為鍵的快取：大小與修改時間相同時不重新讀取。
 function cachedLut(file, cache) {
   let st
@@ -172,10 +180,20 @@ class GradeBook {
     this.cache = { files: new Map(), packed: new Map() }
     this.timer = null
     this.dirty = false
-    try {
-      const j = JSON.parse(fs.readFileSync(file, 'utf8'))
-      for (const id of Object.keys(j.clips || {})) this.clips[id] = sanitize(j.clips[id])
-    } catch (_) { /* 沒有檔案或格式錯誤：從預設開始 */ }
+    this.recovered = null // 讀不懂的舊檔已改名保留時：{ path }
+    let raw = null
+    try { raw = fs.readFileSync(file, 'utf8') } catch (_) { /* 沒有檔案：從預設開始 */ }
+    if (raw !== null) {
+      try {
+        const j = JSON.parse(raw)
+        for (const id of Object.keys(j.clips || {})) this.clips[id] = sanitize(j.clips[id])
+      } catch (_) {
+        // 格式錯誤：先改名保留（避免之後的儲存覆寫掉原本的內容），再從預設開始
+        const bad = file + '.bad-' + new Date().toISOString().replace(/[:.]/g, '-')
+        fs.renameSync(file, bad)
+        this.recovered = { path: bad }
+      }
+    }
   }
 
   scheduleSave() {
@@ -203,9 +221,14 @@ class GradeBook {
 
   grade(id) { return sanitize(this.clips[id] || defaultGrade()) }
 
-  checkpoint(id) {
+  checkpoint(id, batch = null) {
+    this.pushHistory(id, JSON.stringify(this.grade(id)), batch)
+  }
+
+  // 歷史紀錄：每筆為 { json, batch }；batch 不為 null 表示屬於同一次「套用到多個素材」，復原時一起還原。
+  pushHistory(id, json, batch = null) {
     const list = this.hist.get(id) || []
-    list.push(JSON.stringify(this.grade(id)))
+    list.push({ json, batch })
     if (list.length > HISTORY_MAX) list.shift()
     this.hist.set(id, list)
   }
@@ -268,18 +291,112 @@ class GradeBook {
     this.commit(id, next)
   }
 
+  // 回傳 { skipped }：同一批次的素材若在套用後又被修改，不會被還原，列在 skipped（id 陣列）讓呼叫端告知使用者。
   undo(id) {
     const list = this.hist.get(id) || []
     if (!list.length) throw new Error('沒有可以復原的操作')
-    this.commit(id, JSON.parse(list.pop()))
+    const e = list.pop()
+    this.commit(id, JSON.parse(e.json))
+    const skipped = []
+    if (e.batch) {
+      // 同一次批次套用的素材（含來源）：一併還原（一次復原整批）
+      for (const [oid, olist] of this.hist) {
+        if (oid === id || !olist.some(x => x.batch === e.batch)) continue
+        const top = olist[olist.length - 1]
+        if (top && top.batch === e.batch) { olist.pop(); this.commit(oid, JSON.parse(top.json)) }
+        else skipped.push(oid)
+      }
+    }
+    return { skipped }
+  }
+
+  // 目前所有素材（含復原紀錄）參照的 LUT 檔案路徑（絕對路徑）。覆寫 .cube 前用來檢查。
+  lutPaths() {
+    const out = new Set()
+    const add = g => { if (g && g.lut && typeof g.lut.path === 'string') out.add(path.resolve(g.lut.path)) }
+    for (const id of Object.keys(this.clips)) add(this.clips[id])
+    for (const list of this.hist.values()) for (const e of list) { try { add(JSON.parse(e.json)) } catch (_) { /* 略過 */ } }
+    return out
+  }
+
+  // 批次套用（items: [{ id, kind: 'photo'|'video', name, skip }]，opts: { exp, k, tint, lut }）。
+  // 只複製 曝光、色溫（k）、色調、LUT；絕不複製輸入色彩空間或拍攝色溫（shot）。
+  // 影片的輸入未確認時略過；LUT 不相容時只略過 LUT，其他參數照常套用，並說明原因。每個素材失敗時還原它原本的設定。
+  applyBatch(sourceId, items, opts) {
+    const src = this.grade(sourceId)
+    const batch = 'b' + Date.now().toString(36) + '-' + (++batchSeq).toString(36)
+    const applied = [], skipped = []
+    // 來源 LUT 每批只讀取與解析一次，各素材共用
+    let srcLut = null, srcLutErr = null
+    if (opts.lut && src.lut) {
+      try { srcLut = readLut(src.lut.path) } catch (err) { srcLutErr = err }
+    }
+    for (const it of items) {
+      const id = it.id
+      if (it.skip) { skipped.push({ id, name: it.name, reason: it.skip }); continue }
+      if (it.kind === 'video' && !this.grade(id).confirmed) {
+        skipped.push({ id, name: it.name, reason: '輸入色彩空間尚未確認，先在該素材確認後再套用' })
+        continue
+      }
+      const before = JSON.stringify(this.grade(id))
+      const parts = [], notes = []
+      try {
+        if (opts.exp) { this.set(id, { exp: src.exp }); parts.push('曝光') }
+        if (opts.k || opts.tint) {
+          const patch = {}
+          // 色溫以 mired 相對位移複製：1/k_t = 1/shot_t + (1/k_s − 1/shot_s)，夾在 2000–12000 K
+          if (opts.k) patch.k = relativeK(src.k, src.shot, this.grade(id).shot)
+          if (opts.tint) patch.tint = src.tint
+          this.set(id, patch)
+          parts.push('色溫與色調')
+        }
+        if (opts.lut) {
+          // 輸出型 LUT 不適用於顯示參考的來源（Rec.709、sRGB）；照片以實際的輸入（RAW 或 sRGB）判斷
+          const effIn = it.kind === 'photo' ? it.photo : this.grade(id).input
+          if (!src.lut) notes.push('來源沒有 LUT，未套用 LUT')
+          else if (src.lut.cls === LUT.CLASS.OUTPUT && (effIn === 'srgb' || effIn === 'rec709')) {
+            notes.push('輸出型 LUT 不適用於顯示參考的來源（Rec.709、sRGB），未套用 LUT')
+          } else {
+            const prevLut = this.grade(id).lut
+            try {
+              if (srcLutErr) throw srcLutErr
+              this.loadLutRaw(id, src.lut.path, srcLut)
+              if (src.lut.cls) this.set(id, { lutCls: src.lut.cls })
+              if (src.lut.space) this.set(id, { lutSpace: src.lut.space })
+              parts.push('LUT')
+            } catch (err) {
+              // 不相容或檔案無法讀取：只還原 LUT，其他參數保留
+              this.commit(id, { ...this.grade(id), lut: prevLut })
+              notes.push('LUT 略過：' + (err && err.message ? err.message : '無法套用'))
+            }
+          }
+        }
+      } catch (err) {
+        this.commit(id, JSON.parse(before))
+        skipped.push({ id, name: it.name, reason: err && err.message ? err.message : '無法套用' })
+        continue
+      }
+      const after = JSON.stringify(this.grade(id))
+      if (after !== before) this.pushHistory(id, before, batch)
+      applied.push({ id, name: it.name, parts, notes, changed: after !== before })
+    }
+    // 來源也記一筆（內容不變）同一個批次編號：復原時從來源或任一素材按下，都能一次還原整批
+    if (applied.some(a => a.changed)) this.pushHistory(sourceId, JSON.stringify(src), batch)
+    return { batch, applied, skipped }
   }
 
   // 載入 LUT 檔（類型與輸入空間留空，選擇後才會套用）。失敗時保留先前的 LUT。
   loadLut(id, file) {
-    const fresh = readLut(file) // 失敗會丟出中文錯誤，呼叫端不變更設定
+    const before = JSON.stringify(this.grade(id))
+    this.loadLutRaw(id, file) // 失敗時丟出錯誤，不留下歷史紀錄
+    this.pushHistory(id, before)
+  }
+
+  // 同 loadLut，但不寫入歷史（批次套用與色卡轉換會自行記錄）。
+  loadLutRaw(id, file, parsed = null) {
+    const fresh = parsed || readLut(file) // 失敗會丟出中文錯誤，呼叫端不變更設定（parsed：已解析的結果，批次套用時共用）
     this.cache.files.set(file, fresh)
     const g = this.grade(id)
-    this.checkpoint(id)
     this.commit(id, {
       ...g,
       lut: { path: file, name: path.basename(file), size: fresh.size, grid: fresh.lut.size, mtimeMs: fresh.mtimeMs, sha256: fresh.sha256, cls: null, space: null },

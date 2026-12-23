@@ -149,6 +149,7 @@
             <h3>3D LUT（.cube）</h3>
             <div class="acts mt0">
               <button type="button" class="btn btn--out" id="btnLoad">載入 .cube</button>
+              <button type="button" class="btn btn--out" id="btnLrLut">從 Lightroom preset 建立 LUT</button>
             </div>
             <p class="hint danger" id="lutErr" role="alert" hidden></p>
             <div id="lutBox" hidden>
@@ -174,6 +175,18 @@
               <p class="hint" id="lutWarn"></p>
               <div class="acts"><button type="button" class="btn btn--out btn--danger" id="btnRemoveLut">移除 LUT</button></div>
             </div>
+          </section>
+
+          <section class="sec" id="batchSec" hidden>
+            <h3>套用到其他素材</h3>
+            <p class="hint" id="batchInfo"></p>
+            <div class="radios" role="group" aria-label="要套用的項目">
+              <label class="opt"><input type="checkbox" id="bxExp" checked><span>曝光</span></label>
+              <label class="opt"><input type="checkbox" id="bxK" checked><span>色溫與色調</span></label>
+              <label class="opt"><input type="checkbox" id="bxLut"><span>LUT<small>不相容的素材會略過 LUT，並說明原因</small></span></label>
+            </div>
+            <div class="acts"><button type="button" class="btn btn--pri" id="btnBatch">套用目前調色到選取的素材</button></div>
+            <p class="hint" id="batchMsg" role="status" hidden></p>
           </section>
 
           <section class="sec">
@@ -215,6 +228,36 @@
   </div>
 
   <footer class="ftr"><span id="fSum"></span><span class="grow"></span><span>代理檔存於本機快取，不寫入原檔旁</span></footer>
+
+  <div class="scrim" id="lrScrim" hidden>
+    <div class="dlg dlg--wide" role="dialog" aria-modal="true" aria-labelledby="lrT" id="lrDlg">
+      <h2 class="h1" id="lrT">從 Lightroom preset 建立 LUT</h2>
+      <ol class="lr-steps">
+        <li>
+          <p><strong>1. 儲存色卡</strong>：產生 16-bit sRGB 色卡 TIFF。色卡內含 33³ 個色塊。</p>
+          <div class="acts mt0"><button type="button" class="btn btn--out" id="lrSave">儲存色卡 TIFF…</button></div>
+          <p class="hint" id="lrSaveMsg" role="status" hidden></p>
+        </li>
+        <li>
+          <p><strong>2. 在 Lightroom 套用 preset 並匯出</strong>：把 preset 套用到色卡上，然後匯出。</p>
+          <ul class="lr-list">
+            <li>格式：TIFF，16 位元／通道</li>
+            <li>色彩空間：sRGB</li>
+            <li>尺寸：原始大小（不縮放、不加邊框）</li>
+            <li>輸出銳利化：關閉</li>
+            <li>preset 中的清晰度、去朦朧、暈影、顆粒、銳利化、雜訊減少請先關閉，否則色卡會被改動</li>
+          </ul>
+        </li>
+        <li>
+          <p><strong>3. 載入匯出的 TIFF</strong>：檢查位元深度與 sRGB，轉成 .cube（顯示域），存到你選擇的位置，並套用到目前素材。</p>
+          <div class="acts mt0"><button type="button" class="btn btn--pri" id="lrLoad">載入匯出的 TIFF…</button></div>
+          <p class="hint danger" id="lrLoadMsg" role="alert" hidden></p>
+        </li>
+      </ol>
+      <p class="hint">轉換後的 LUT 會重現 preset 套用在 sRGB 影像上的效果。轉換不會覆寫任何原始檔案，也不會覆寫仍被素材使用中的 .cube。</p>
+      <div class="dlg-acts"><button type="button" class="btn btn--out" id="lrClose">關閉</button></div>
+    </div>
+  </div>
 
   <div class="scrim" id="expScrim" hidden>
     <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="expT" id="expDlg">

@@ -59,6 +59,7 @@ function markerOrigin(m) {
 
 // ICC 描述檔：與匯出共用 core/color/icc.js
 const { srgbIccProfile } = require('./color/icc')
+const { iccDescription } = require('./photo')
 
 // ---------- TIFF（16-bit RGB，未壓縮，little-endian，內嵌 ICC） ----------
 function encodeTiff16(rgb16, width, height, icc) {
@@ -157,9 +158,9 @@ function checkGeometry(rgb16, width, height) {
     throw Error(`圖片尺寸為 ${width}×${height}，與色卡方向相反，疑似旋轉 90°，請旋轉回原方向後再試。`)
   }
   if (width < WIDTH || height < HEIGHT) {
-    throw Error(`圖片尺寸不符：預期 ${WIDTH}×${HEIGHT}，收到 ${width}×${height}，疑似被裁切，請匯出完整色卡。`)
+    throw Error(`圖片尺寸不符：預期 ${WIDTH}×${HEIGHT}，收到 ${width}×${height}，疑似被裁切或縮放，請匯出完整色卡，並請勿縮放。`)
   }
-  throw Error(`圖片尺寸不符：預期 ${WIDTH}×${HEIGHT}，收到 ${width}×${height}，請確認未縮放或加上邊框。`)
+  throw Error(`圖片尺寸不符：預期 ${WIDTH}×${HEIGHT}，收到 ${width}×${height}，請勿縮放或加上邊框，請以原始大小匯出。`)
 }
 
 // 依方向對應標記色塊位置：若圖片被旋轉或翻轉，標記會出現在對應的鏡射位置，依序讀出仍為由暗到亮。
@@ -207,7 +208,45 @@ function chartToCube(rgb16, width, height) {
   return lines.join('\n') + '\n'
 }
 
+// 讀取 TIFF 的 BitsPerSample（第一個通道）；不是 TIFF 或沒有該標籤時回傳 null。
+function tiffBitsPerSample(buf) {
+  const sig = buf.toString('latin1', 0, 2)
+  if (sig !== 'II' && sig !== 'MM') return null
+  const le = sig === 'II'
+  const u16 = p => (le ? buf.readUInt16LE(p) : buf.readUInt16BE(p))
+  const u32 = p => (le ? buf.readUInt32LE(p) : buf.readUInt32BE(p))
+  const ifd = u32(4)
+  const n = u16(ifd)
+  for (let i = 0; i < n; i++) {
+    const e = ifd + 2 + i * 12
+    if (u16(e) !== 258) continue
+    const count = u32(e + 4)
+    const at = count * 2 <= 4 ? e + 8 : u32(e + 8)
+    return u16(at)
+  }
+  return null
+}
+
+// Lightroom 匯出的色卡檢查：必須是 16-bit 的 sRGB TIFF。回傳 null 表示可以使用，否則回傳中文說明。
+function checkLrChartTiff(buf) {
+  try {
+    return checkLrChartTiffUnsafe(buf)
+  } catch (_) {
+    return '色卡 TIFF 可能已損毀，無法讀取。請重新在 Lightroom 匯出。'
+  }
+}
+function checkLrChartTiffUnsafe(buf) {
+  const sig = buf.toString('latin1', 0, 2)
+  if (sig !== 'II' && sig !== 'MM') return '請匯出 TIFF 格式（16-bit、sRGB）。'
+  const bits = tiffBitsPerSample(buf)
+  if (bits !== 16) return '請在 Lightroom 匯出 16-bit TIFF（目前為 ' + (bits || '未知') + '-bit）。'
+  const icc = iccDescription(buf)
+  if (!icc || !/sRGB/i.test(icc)) return '圖片不是 sRGB 色彩空間（或沒有色彩描述檔）。請在 Lightroom 匯出時選擇 sRGB。'
+  return null
+}
+
 module.exports = {
+  checkLrChartTiff, tiffBitsPerSample,
   makeChart, chartToCube, srgbIccProfile, encodeTiff16,
   CHART: { N, TOTAL, PATCH, GUTTER, PITCH, COLS, ROWS, WIDTH, HEIGHT, MARKERS, SHUFFLE_SEED },
   patchOrder: () => Uint32Array.from(ORDER),

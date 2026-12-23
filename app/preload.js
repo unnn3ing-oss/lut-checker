@@ -49,6 +49,9 @@ contextBridge.exposeInMainWorld('cgl', {
   gradeUndo: (id, haveKey) => ipcRenderer.invoke('grade:undo', id, haveKey),
   lutOpen: id => ipcRenderer.invoke('lut:open', id),
   lutRemove: (id, haveKey) => ipcRenderer.invoke('lut:remove', id, haveKey),
+  gradeBatch: (sourceId, targetIds, opts, haveKey) => ipcRenderer.invoke('grade:batch', sourceId, targetIds, opts, haveKey),
+  lutChart: () => ipcRenderer.invoke('lut:chart'),
+  lutFromChart: (id, haveKey) => ipcRenderer.invoke('lut:fromChart', id, haveKey),
   onChange: cb => {
     const handler = (_event, item) => cb(item)
     ipcRenderer.on('engine:change', handler)

@@ -8,6 +8,7 @@ const { GradeBook, rangeOf } = require('./colorcore')
 const { isRawName, targetSize } = require('../core/photo')
 const { Exporter } = require('../core/export')
 const EXPORT_POLICY = require('../core/exportpolicy')
+const HALD = require('../core/hald')
 const crypto = require('crypto')
 
 app.setName('ColorGradeLab')
@@ -185,7 +186,7 @@ function exportFail (err) {
   const j = exportJob
   exportRelease()
   if (j) { try { j.exporter.abort() } catch (_) { /* 已結束 */ } }
-  throw new Error(err && err.message ? err.message : '匯出失敗')
+  throw new Error(err && err.code ? EXPORT_POLICY.writeErrorText(err) : (err && err.message) || '匯出失敗')
 }
 
 function requireExportJob (token) {
@@ -260,7 +261,7 @@ async function exportFinish ({ token }) {
     tmp = await j.exporter.finish()
     const again = checkExportTarget(j.target, j.format)
     if (!again.ok) throw new Error(again.message)
-    fs.renameSync(tmp, j.target)
+    EXPORT_POLICY.commitFile(tmp, j.target, { overwrite: fs.existsSync(j.target) }) // 新檔案用 link 放置（不覆寫）；本程式先前的檔案才 rename
     loadLedger()
     exportLedger = exportLedger.filter(r => r.key !== EXPORT_POLICY.keyOf(j.target, process.platform))
     exportLedger.push(EXPORT_POLICY.ledgerEntry(j.target, process.platform))
@@ -364,6 +365,116 @@ async function openLut (id, haveKey) {
   return book.view(id, haveKey, clip)
 }
 
+// ---------- 色卡（Lightroom preset → 3D LUT） ----------
+// 寫入新檔案（色卡 TIFF、.cube）：與匯出相同的安全規則；先寫暫存檔，再以 link（或 rename）放到目標位置。
+function saveNewFile ({ format, chosen, bytes }) {
+  const check = checkExportTarget(chosen, format)
+  if (!check.ok) throw new Error(check.message)
+  const target = check.target
+  if (format === 'cube' && requireGrades().lutPaths().has(path.resolve(target))) {
+    throw new Error('這個 .cube 正被素材使用中，不能覆寫，請選擇其他檔名')
+  }
+  const tmp = path.join(path.dirname(target), '.' + path.basename(target) + '.' + crypto.randomBytes(6).toString('hex') + '.part')
+  try {
+    fs.writeFileSync(tmp, bytes)
+    EXPORT_POLICY.commitFile(tmp, target, { overwrite: fs.existsSync(target) })
+  } catch (err) {
+    try { fs.unlinkSync(tmp) } catch (_) { /* 暫存檔不存在 */ }
+    throw new Error(err && err.code ? EXPORT_POLICY.writeErrorText(err) : (err && err.message) || '寫入失敗，請再試一次')
+  }
+  loadLedger()
+  const key = EXPORT_POLICY.keyOf(target, process.platform)
+  exportLedger = exportLedger.filter(r => r.key !== key)
+  exportLedger.push(EXPORT_POLICY.ledgerEntry(target, process.platform))
+  saveLedger()
+  return target
+}
+// 原生儲存對話框（測試時可用環境變數指定路徑，僅在非封裝版本）
+async function pickSavePath ({ envVar, title, defaultName, filters }) {
+  let chosen = process.env[envVar]
+  if (!(TEST_HOOKS && chosen)) {
+    const r = await dialog.showSaveDialog(win || undefined, { title, defaultPath: path.join(app.getPath('documents'), defaultName), filters })
+    if (r.canceled || !r.filePath) return null
+    chosen = r.filePath
+  }
+  return chosen
+}
+async function saveChart () {
+  const chosen = await pickSavePath({ envVar: 'CGL_TEST_CHART_PATH', title: '儲存色卡 TIFF', defaultName: 'lut-chart-16bit-srgb.tif', filters: [{ name: 'TIFF', extensions: ['tif'] }] })
+  if (!chosen) return { cancelled: true }
+  const chart = HALD.makeChart()
+  const target = saveNewFile({ format: 'tiff16', chosen, bytes: chart.tiff })
+  return { name: path.basename(target) }
+}
+// 預設 .cube 檔名：由色卡 TIFF 檔名推得，且不與既有檔案或使用中的 .cube 重複
+function uniqueCubeName (base) {
+  const dir = app.getPath('documents'), refs = requireGrades().lutPaths()
+  let name = base + '.cube'
+  for (let n = 2; fs.existsSync(path.join(dir, name)) || refs.has(path.resolve(dir, name)); n++) name = base + '-' + n + '.cube'
+  return name
+}
+// 讀回 Lightroom 匯出的色卡：檢查 16-bit sRGB → 解碼完整解析度 → 色卡轉 .cube（顯示域）→ 存檔 → 套用到目前素材
+async function lutFromChart (id, haveKey) {
+  const cid = checkId(id)
+  const book = requireGrades()
+  clipInfo(cid)
+  let file = process.env.CGL_TEST_LR_OPEN
+  if (!(TEST_HOOKS && file)) {
+    const r = await dialog.showOpenDialog(win, { title: '載入 Lightroom 匯出的色卡', properties: ['openFile'], filters: [{ name: 'TIFF', extensions: ['tif', 'tiff'] }] })
+    if (r.canceled || !r.filePaths.length) return { cancelled: true }
+    file = r.filePaths[0]
+  }
+  let head
+  try { head = fs.readFileSync(file) } catch (_) { throw new Error('無法讀取所選的檔案') }
+  const bad = HALD.checkLrChartTiff(head)
+  if (bad) throw new Error(bad)
+  let decoded
+  try {
+    decoded = await require(ENGINE_MODULE).decodeFile(file)
+  } catch (_) { throw new Error('色卡 TIFF 可能已損毀，無法解碼。請重新在 Lightroom 匯出，或確認檔案未被截斷。') }
+  let cube
+  try { cube = HALD.chartToCube(decoded.codes, decoded.width, decoded.height) } catch (err) { throw new Error(err.message) }
+  const chosen = await pickSavePath({ envVar: 'CGL_TEST_CUBE_PATH', title: '儲存 3D LUT（.cube）', defaultName: uniqueCubeName(path.basename(file, path.extname(file))), filters: [{ name: '3D LUT', extensions: ['cube'] }] })
+  if (!chosen) return { cancelled: true }
+  const out = saveNewFile({ format: 'cube', chosen, bytes: Buffer.from(cube, 'utf8') })
+  // 套用為顯示域 LUT（色卡的輸入與輸出都是 sRGB 顯示值）；歷史紀錄由 loadLut 記錄，一次復原即可還原
+  book.loadLut(cid, out)
+  book.set(cid, { lutCls: 'display', lutSpace: 'display' })
+  return { ...gradeView(cid, haveKey), lrName: path.basename(out) }
+}
+
+// 批次套用：來源素材的調色 → 選取的其他素材（只複製勾選的項目；不複製輸入色彩空間或拍攝色溫）
+// 照片的實際輸入（與 clipInfo 相同規則）：RAW → raw，其他 → srgb
+function photoInputOf (file) { return isRawName(file) ? 'raw' : 'srgb' }
+// 素材顯示名稱（找不到時回傳編號）
+function nameOf (id) {
+  const items = requireEngine().list()
+  const it = (Array.isArray(items) ? items : []).find(x => String(x.id) === String(id))
+  return it && it.name ? it.name : String(id)
+}
+
+function batchItems (sid, targetIds) {
+  const list = requireEngine().list()
+  const items = Array.isArray(list) ? list : []
+  const byId = new Map(items.map(x => [String(x.id), x]))
+  const seen = new Set()
+  const out = []
+  for (const raw of targetIds) {
+    const tid = checkId(raw)
+    const key = String(tid)
+    if (key === String(sid) || seen.has(key)) continue
+    seen.add(key)
+    const it = byId.get(key)
+    if (!it) { out.push({ id: tid, name: '（已移除）', skip: '找不到這個素材，可能已被移除' }); continue }
+    const name = it.name || key
+    if (it.state === 'photo') out.push({ id: tid, kind: 'photo', name, photo: photoInputOf(enginePaths.get(key) || it.name || '') })
+    else if (it.state === 'unsupported') out.push({ id: tid, name, skip: '無法播放的檔案不能調色' })
+    else if (it.state === 'waiting' || it.state === 'judging' || !it.source) out.push({ id: tid, name, skip: '判斷完成後才能調色' })
+    else out.push({ id: tid, kind: 'video', name })
+  }
+  return out
+}
+
 function registerIpc () {
   handle('app:status', () => {
     const t = toolStatus()
@@ -396,10 +507,22 @@ function registerIpc () {
   handle('grade:undo', (id, haveKey) => {
     const cid = checkId(id)
     clipInfo(cid)
-    requireGrades().undo(cid)
-    return gradeView(cid, haveKey)
+    const r = requireGrades().undo(cid)
+    return { ...gradeView(cid, haveKey), undoSkipped: r.skipped.map(x => nameOf(x)) }
   })
   handle('lut:open', id => openLut(checkId(id), null))
+  handle('lut:chart', () => saveChart())
+  handle('lut:fromChart', (id, haveKey) => lutFromChart(id, checkKey(haveKey)))
+  handle('grade:batch', (sourceId, targetIds, opts, haveKey) => {
+    const sid = checkId(sourceId)
+    if (!Array.isArray(targetIds) || targetIds.length > 500) throw new Error('選取的素材格式不正確')
+    if (!opts || typeof opts !== 'object') throw new Error('套用項目格式不正確')
+    const o = { exp: opts.exp === true, k: opts.k === true, tint: opts.tint === true, lut: opts.lut === true }
+    if (!o.exp && !o.k && !o.tint && !o.lut) throw new Error('請至少勾選一項要套用的設定')
+    clipInfo(sid)
+    const result = requireGrades().applyBatch(sid, batchItems(sid, targetIds), o)
+    return { ...result, view: gradeView(sid, checkKey(haveKey)) }
+  })
   handle('lut:remove', (id, haveKey) => {
     const cid = checkId(id)
     clipInfo(cid)
@@ -555,6 +678,13 @@ app.whenReady().then(() => {
   startEngine()
   registerIpc()
   createWindow()
+  if (grades.recovered) {
+    const bad = grades.recovered.path
+    win.webContents.once('did-finish-load', () => dialog.showMessageBox(win, {
+      type: 'warning', message: '調色紀錄無法讀取',
+      detail: '原本的調色紀錄檔格式錯誤，已改名保留為：\n' + bad + '\n\n目前的素材將從預設的調色設定開始。',
+    }))
+  }
   app.on('activate', () => { if (!win) createWindow() })
 })
 

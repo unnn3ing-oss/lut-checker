@@ -316,3 +316,143 @@ test('影片不能使用照片的輸入：回到預設且未確認', () => {
   assert.equal(v.grade.confirmed, false)
   assert.equal(v.grade.mediaNote, '')
 })
+
+test('批次套用：只複製曝光、色溫、色調；不複製輸入色彩空間或拍攝色溫', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-a.json'))
+  book.set('src', { input: 'rec709', confirmed: true, exp: 1.2, shot: 3800, k: 4200, tint: 7 })
+  book.set('dst', { input: 'slog3-s3', confirmed: true, shot: 6500, k: 6500, exp: 0, tint: 0 })
+  const r = book.applyBatch('src', [{ id: 'dst', kind: 'video', name: 'B.mp4' }], { exp: true, k: true, tint: true, lut: false })
+  assert.equal(r.applied.length, 1)
+  const g = book.grade('dst')
+  assert.equal(g.exp, 1.2)
+  // 色溫為 mired 相對位移：1/k_t = 1/6500 + (1/4200 - 1/3800)，約 7765 K，取 50 K 為 7750
+  assert.equal(g.k, 7750)
+  assert.equal(g.tint, 7)
+  assert.equal(g.input, 'slog3-s3', '輸入色彩空間不被複製')
+  assert.equal(g.shot, 6500, '拍攝色溫不被複製')
+})
+
+test('批次套用：影片輸入未確認時略過並說明', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-b.json'))
+  book.set('src', { exp: 0.5 })
+  book.set('v', { input: 'slog3-cine', confirmed: false })
+  const r = book.applyBatch('src', [{ id: 'v', kind: 'video', name: 'V.mov' }], { exp: true })
+  assert.equal(r.applied.length, 0)
+  assert.equal(r.skipped.length, 1)
+  assert.match(r.skipped[0].reason, /尚未確認/)
+  assert.equal(book.grade('v').exp, 0)
+})
+
+test('批次套用：LUT 不相容時只略過 LUT，其他參數照常套用', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-c.json'))
+  const lut = writeCube('out.cube', cubeText(17))
+  book.loadLut('src', lut)
+  book.set('src', { lutCls: 'output', lutSpace: 'acescct', exp: 0.3 })
+  book.set('dst', { input: 'rec709', confirmed: true, exp: 0 })
+  const r = book.applyBatch('src', [{ id: 'dst', kind: 'video', name: 'R.mp4' }], { exp: true, lut: true })
+  assert.equal(r.applied.length, 1)
+  assert.equal(book.grade('dst').exp, 0.3)
+  assert.equal(book.grade('dst').lut, null, '不相容的 LUT 不套用')
+  assert.match(r.applied[0].notes.join(' '), /輸出型 LUT 不適用/)
+})
+
+test('批次套用：一次復原可以還原整批（從任一素材復原）', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-d.json'))
+  book.set('src', { exp: 0.8 })
+  book.set('p1', { exp: 0 })
+  book.set('p2', { exp: -0.4 })
+  book.applyBatch('src', [{ id: 'p1', kind: 'photo', name: '1' }, { id: 'p2', kind: 'photo', name: '2' }], { exp: true })
+  assert.equal(book.grade('p1').exp, 0.8)
+  assert.equal(book.grade('p2').exp, 0.8)
+  book.undo('p2')
+  assert.equal(book.grade('p1').exp, 0, '整批還原')
+  assert.equal(book.grade('p2').exp, -0.4)
+  assert.throws(() => book.undo('p1'), /沒有可以復原/)
+})
+
+test('批次套用：色溫以 mired 相對位移複製，並夾在 2000–12000 K', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-mired.json'))
+  book.set('src', { shot: 5500, k: 5500 })
+  book.set('same', { shot: 5500, k: 5500 })
+  book.set('other', { shot: 3200, k: 3200 })
+  book.applyBatch('src', [{ id: 'same', kind: 'photo', name: '1' }, { id: 'other', kind: 'photo', name: '2' }], { k: true })
+  assert.equal(book.grade('same').k, 5500)
+  assert.equal(book.grade('same').shot, 5500, '拍攝色溫不被複製')
+  assert.equal(book.grade('other').k, 3200, '來源與目標的拍攝色溫相同時，色溫不變')
+  book.set('src2', { shot: 12000, k: 2000 })
+  book.set('edge', { shot: 2000, k: 2000 })
+  book.applyBatch('src2', [{ id: 'edge', kind: 'photo', name: '3' }], { k: true })
+  assert.equal(book.grade('edge').k, 2000, '結果低於 2000 K 時夾在 2000')
+})
+
+test('批次套用：來源素材與目標一起記錄，從來源復原可還原整批', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-e.json'))
+  book.set('src', { exp: 0.8 })
+  book.set('p1', { exp: 0 })
+  book.set('p2', { exp: 0 })
+  book.applyBatch('src', [{ id: 'p1', kind: 'photo', name: '1' }, { id: 'p2', kind: 'photo', name: '2' }], { exp: true })
+  const u = book.undo('src')
+  assert.deepEqual(u.skipped, [])
+  assert.equal(book.grade('src').exp, 0.8, '來源內容不變')
+  assert.equal(book.grade('p1').exp, 0)
+  assert.equal(book.grade('p2').exp, 0)
+  assert.throws(() => book.undo('src'), /沒有可以復原/)
+})
+
+test('批次套用後目標又被修改：整批復原時該素材不還原並回報', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-f.json'))
+  book.set('src', { exp: 0.5 })
+  book.set('p1', { exp: 0 })
+  book.set('p2', { exp: 0 })
+  book.applyBatch('src', [{ id: 'p1', kind: 'photo', name: '1' }, { id: 'p2', kind: 'photo', name: '2' }], { exp: true })
+  book.set('p2', { exp: -1 }, { checkpoint: true })
+  const u = book.undo('p1')
+  assert.deepEqual(u.skipped, ['p2'])
+  assert.equal(book.grade('p1').exp, 0, 'p1 還原')
+  assert.equal(book.grade('p2').exp, -1, 'p2 之後的修改保留')
+  assert.equal(book.grade('src').exp, 0.5)
+})
+
+test('批次套用：來源的 LUT 每批只讀取一次', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-g.json'))
+  const lut = writeCube('once.cube', cubeText(17))
+  book.loadLut('src', lut)
+  book.set('src', { lutCls: 'display', lutSpace: 'display' })
+  const targets = ['a', 'b', 'c'].map(id => ({ id, kind: 'photo', name: id, photo: 'srgb' }))
+  const realRead = fs.readFileSync
+  let reads = 0
+  fs.readFileSync = function (p, ...rest) { if (String(p) === lut) reads++; return realRead.call(this, p, ...rest) }
+  try { book.applyBatch('src', targets, { lut: true }) } finally { fs.readFileSync = realRead }
+  assert.equal(reads, 1, '三個目標只讀取一次 LUT 檔案')
+  for (const id of ['a', 'b', 'c']) assert.equal(book.grade(id).lut.path, lut)
+})
+
+test('批次套用：照片的輸出型 LUT 依實際輸入（sRGB）略過並說明', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-h.json'))
+  const lut = writeCube('out2.cube', cubeText(17))
+  book.loadLut('src', lut)
+  book.set('src', { lutCls: 'output', lutSpace: 'acescct' })
+  const r = book.applyBatch('src', [{ id: 'jpg', kind: 'photo', name: 'a.jpg', photo: 'srgb' }], { lut: true })
+  assert.equal(book.grade('jpg').lut, null)
+  assert.match(r.applied[0].notes.join(' '), /輸出型 LUT 不適用/)
+})
+
+test('lutPaths 列出素材與復原紀錄參照的 LUT 檔案', () => {
+  const book = new CC.GradeBook(path.join(dir, 'batch-i.json'))
+  const a = writeCube('ref-a.cube', cubeText(17))
+  book.loadLut('x', a)
+  assert.equal(book.lutPaths().has(path.resolve(a)), true)
+  book.removeLut('x')
+  assert.equal(book.lutPaths().has(path.resolve(a)), true, '復原紀錄仍參照時也視為使用中')
+})
+
+test('讀不懂的 grades.json 改名保留，不被覆寫，並回報備份路徑', () => {
+  const file = path.join(dir, 'corrupt-grades.json')
+  fs.writeFileSync(file, '{ 這不是 JSON')
+  const book = new CC.GradeBook(file)
+  assert.ok(book.recovered && book.recovered.path, '回報備份路徑')
+  assert.equal(fs.existsSync(file), false, '原檔已改名')
+  assert.equal(fs.readFileSync(book.recovered.path, 'utf8'), '{ 這不是 JSON', '內容保留')
+  assert.match(path.basename(book.recovered.path), /^corrupt-grades\.json\.bad-/)
+  assert.deepEqual(book.clips, {}, '從預設開始')
+})

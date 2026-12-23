@@ -611,4 +611,9 @@ function createEngine(opts = {}) {
   })
 }
 
-module.exports = { createEngine, photoBody8 }
+// 單純解碼一個檔案（完整解析度、16-bit），不加入素材清單：用於讀回 Lightroom 匯出的色卡。
+function decodeFile(file) {
+  return photoDecode(new Set(), file, { cancelled: false }, true)
+}
+
+module.exports = { createEngine, photoBody8, decodeFile }

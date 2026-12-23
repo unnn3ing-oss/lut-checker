@@ -10,10 +10,40 @@ const path = require('path')
 
 const TIFF_EXT = '.tif'
 const JPEG_EXT = '.jpg'
+const CUBE_EXT = '.cube'
+const EXT_OF = { jpeg: JPEG_EXT, tiff16: TIFF_EXT, cube: CUBE_EXT }
+
+function extOf (format) { return EXT_OF[format] || TIFF_EXT }
 
 function finalTarget (chosen, format) {
-  const ext = format === 'jpeg' ? JPEG_EXT : TIFF_EXT
-  return path.join(path.dirname(chosen), path.parse(chosen).name + ext)
+  return path.join(path.dirname(chosen), path.parse(chosen).name + extOf(format))
+}
+
+// 寫入新檔案：先以 link 建立目標（目標已存在會失敗，不會覆寫），成功後移除暫存檔；
+// 不支援 hard link 的檔案系統（例如部分網路磁碟）改用 rename。覆寫本程式先前的檔案時使用 overwrite（rename）。
+function commitFile (tmp, target, { overwrite = false } = {}) {
+  if (overwrite) { fs.renameSync(tmp, target); return }
+  try {
+    fs.linkSync(tmp, target)
+  } catch (err) {
+    if (err && err.code === 'EEXIST') throw new Error('檔案已存在，請選擇其他檔名（不會覆寫既有檔案）')
+    if (err && (err.code === 'EPERM' || err.code === 'ENOTSUP' || err.code === 'EXDEV' || err.code === 'EOPNOTSUPP' || err.code === 'ENOSYS')) {
+      if (fs.existsSync(target)) throw new Error('檔案已存在，請選擇其他檔名（不會覆寫既有檔案）')
+      fs.renameSync(tmp, target)
+      return
+    }
+    throw err
+  }
+  try { fs.unlinkSync(tmp) } catch (_) { /* 暫存檔已不存在 */ }
+}
+
+// 寫入失敗的使用者訊息：不顯示路徑或系統錯誤代碼。
+const WRITE_FAIL_CODES = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EROFS', 'EISDIR', 'ENAMETOOLONG', 'ENOSPC', 'EDQUOT']
+function writeErrorText (err) {
+  if (err && (err.code === 'ENOSPC' || err.code === 'EDQUOT')) return '磁碟空間不足，無法寫入'
+  if (err && WRITE_FAIL_CODES.includes(err.code)) return '無法寫入此位置，請確認資料夾存在'
+  if (err && err.code) return '無法寫入此位置，請確認資料夾存在'
+  return err && err.message ? err.message : '寫入失敗，請再試一次'
 }
 
 // 路徑比對鍵：目錄取真實路徑，加檔名；darwin 預設不分大小寫
@@ -27,7 +57,9 @@ function keyOf (p, platform, realpath = fs.realpathSync) {
 //   回傳 { ok: true, target } 或 { ok: false, message }
 function decide ({ chosen, format, imported = [], ledger = [], platform = process.platform, statFn = fs.statSync, realpath = fs.realpathSync }) {
   const target = finalTarget(chosen, format)
-  const want = format === 'jpeg' ? JPEG_EXT : TIFF_EXT
+  // 資料夾不存在或無法解析：直接說明（不顯示路徑或系統錯誤）
+  try { realpath(path.dirname(target)) } catch (_) { return { ok: false, message: '無法寫入此位置，請確認資料夾存在' } }
+  const want = extOf(format)
   const chosenExt = path.extname(chosen).toLowerCase()
   const exists = fs.existsSync(target)
   // 1. 副檔名不同且改寫後的檔案已存在
@@ -62,4 +94,4 @@ function ledgerEntry (target, platform = process.platform, realpath = fs.realpat
   return { key: keyOf(target, platform, realpath), size: st.size, mtimeMs: st.mtimeMs }
 }
 
-module.exports = { decide, finalTarget, keyOf, ledgerEntry, JPEG_EXT, TIFF_EXT }
+module.exports = { decide, finalTarget, keyOf, ledgerEntry, commitFile, writeErrorText, JPEG_EXT, TIFF_EXT, CUBE_EXT }
