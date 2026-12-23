@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process')
 const { app, BrowserWindow, ipcMain, dialog, MessageChannelMain } = require('electron')
 const { createPlayer } = require('../core/player')
 const { GradeBook, rangeOf } = require('./colorcore')
+const { isRawName } = require('../core/photo')
 
 app.setName('ColorGradeLab')
 
@@ -200,13 +201,15 @@ function clipInfo (id) {
   const items = requireEngine().list()
   const it = (Array.isArray(items) ? items : []).find(x => String(x.id) === String(id))
   if (!it) throw new Error('找不到這個素材，可能已被移除')
-  const range = rangeOf(it.source && it.source.colour ? it.source.colour.range : null)
-  let media = null
   const file = enginePaths.get(String(id))
+  // 照片：範圍一律 full，輸入依素材決定（RAW → raw，其他 → srgb）
+  const photo = it.state === 'photo' ? (isRawName(file || it.name || '') ? 'raw' : 'srgb') : null
+  const range = photo ? 'full' : rangeOf(it.source && it.source.colour ? it.source.colour.range : null)
+  let media = null
   if (file) {
     try { const st = fs.statSync(file); media = { size: st.size, mtimeMs: st.mtimeMs } } catch (_) { media = null }
   }
-  return { range, media }
+  return { range, media, photo }
 }
 // 取得素材的檢視（經過素材檢查）
 function gradeView (id, haveKey) {
@@ -290,12 +293,28 @@ function registerIpc () {
   handle('engine:deleteProxy', async id => { await requireEngine().deleteProxy(checkId(id)) })
   handle('engine:remove', async id => { await requireEngine().remove(checkId(id)) })
   handle('engine:setPreview', async (id, mode) => { await requireEngine().setPreview(checkId(id), checkMode(mode)) })
+  // 照片的 16-bit 資料（GPU 調色用）。錯誤訊息直接給 renderer 顯示（例如沒有 LibRaw 時的安裝提示）。
+  handle('photo:get', async id => {
+    const cid = checkId(id)
+    if (!clipInfo(cid).photo) throw new Error('這不是照片')
+    try {
+      return await requireEngine().photo(cid)
+    } catch (err) {
+      throw new Error(err && err.message ? err.message : '無法讀取照片')
+    }
+  })
+  // 切換素材時結束該照片進行中的解碼（不影響之後重新選取）
+  handle('photo:cancel', id => {
+    requireEngine().cancelPhoto(checkId(id))
+    return true
+  })
   handle('engine:frame', async id => {
     let buf
     try {
       buf = await requireEngine().frame(checkId(id))
     } catch (err) {
       if (err && err.code === 'NEED_LIBRAW') throw new Error('NEED_LIBRAW')
+      if (err && err.code === 'CANCELLED') throw new Error('CANCELLED')
       throw err
     }
     if (!(buf instanceof Uint8Array)) throw new Error('無法取得畫格')

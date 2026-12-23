@@ -428,6 +428,33 @@ async function main() {
     cases.push({ name: '烘焙次數：參數改變後再 30 張畫面', ms: afterChange - afterPlay, unit: '次', max: (afterChange - afterPlay) === 1 ? 0 : 1, tolerance: 0 })
   }
 
+  // 10. 照片（16-bit 碼值，全範圍）：sRGB 零調整；相機 RAW 對 CPU 參考（曝光、白平衡、輸出 LUT）。
+  {
+    const W = 64, H = 32
+    const rr = rng(909)
+    const codes16 = new Uint16Array(W * H * 3)
+    for (let i = 0; i < codes16.length; i++) codes16[i] = Math.floor(rr() * 65536)
+    const photoState = g => { const st = CC.frameState(g, cache, 'full', 16); if (st.error) throw new Error(st.error); return st }
+    // sRGB：無調整時 16-bit 輸入對 8-bit 輸出應相同（容許 1 碼值）
+    gpu.loadPhoto(codes16, W, H)
+    const gs = photoState(grade('srgb'))
+    gpu.setGrade({ params: gs.params, luts: gs.luts, lutKey: gs.lutKey || 'none', lutDomain: CglGpu.domainFor('srgb') })
+    const outS = await gpu.readback({ mode: 'exact' })
+    let worstS = 0
+    for (let p = 0; p < W * H; p++) for (let c = 0; c < 3; c++) worstS = Math.max(worstS, Math.abs(outS[p * 4 + c] - Math.round(codes16[p * 3 + c] / 257)))
+    rec('照片 sRGB 零調整：16-bit 輸入對 8-bit 輸出（最大碼值誤差）', { max: worstS }, { tolerance: 1 })
+    // 相機 RAW：GPU 精確路徑 對 CPU 參考（+0.5 EV、色溫 4200K、色調 +10，輸出 LUT）
+    const rawG = grade('raw', { exp: 0.5, shot: 5500, k: 4200, tint: 10, lut: lutRec('output', 'acescct') })
+    const rs = photoState(rawG)
+    gpu.loadPhoto(codes16, W, H)
+    gpu.setGrade({ params: rs.params, luts: rs.luts, lutKey: rs.lutKey || 'none', lutDomain: CglGpu.domainFor('raw') })
+    const outR = await gpu.readback({ mode: 'exact' })
+    const cpuR = PIPE.renderCpu({ input: 'raw', bits: 16, range: 'full', codes: Array.from(codes16) }, { exposureStops: 0.5, asShotK: 5500, targetK: 4200, tint: 10, outBits: 8, outRange: 'full', luts: [{ cls: 'output', lut: LUT, space: 'acescct' }] })
+    let worstR = 0
+    for (let p = 0; p < W * H; p++) for (let c = 0; c < 3; c++) worstR = Math.max(worstR, Math.abs(outR[p * 4 + c] - cpuR.codes[p * 3 + c]))
+    rec('相機 RAW（+0.5 EV、4200K、輸出 LUT）：GPU 對 CPU 參考（8-bit 最大碼值誤差）', { max: worstR }, { tolerance: 2 })
+  }
+
   // 7. 效能：1920×1080（GPU 內的調色與顯示；軟體模擬的數字不代表實機）
   {
     const f = makeYuv(1920, 1080, 'pc', 61)

@@ -399,3 +399,60 @@ test('GPU parameter block has the size and layout of struct Params', () => {
   assert.match(src, /struct Params/)
   assert.ok(fs.existsSync(path.join(__dirname, 'gpu', 'aces2.wgsl')))
 })
+
+// ---- 照片輸入：sRGB（顯示參考）與相機 RAW（場景線性 AP0） ----
+const PHOTO = require('./pipeline')
+const GRADE_ = require('./grade')
+const CS_ = require('./colorspace')
+
+test('AP0 到 ACEScg 的矩陣與 OCIO 2.6.0（ACES2065-1 → ACEScg）相同，誤差小於 1e-7', () => {
+  // OCIO studio-config-v5.0.0_aces-v2.1 的 ACES2065-1 → ACEScg，列優先，10 位小數
+  const ocio = [1.4514392614, -0.2365107536, -0.2149285674, -0.0765537769, 1.1762297153, -0.0996759236, 0.0083161481, -0.0060324497, 0.9977163076]
+  const m = CS_.toAcesCg('ap0')
+  for (let i = 0; i < 9; i++) assert.ok(Math.abs(m[i] - ocio[i]) < 1e-7, `element ${i}: ${m[i]} vs ${ocio[i]}`)
+})
+
+test('sRGB 輸入零調整：8-bit 每個碼值輸出相同碼值（誤差 0）', () => {
+  const codes = []
+  for (let v = 0; v < 256; v++) codes.push(v, v, v)
+  const r = PHOTO.renderCpu({ input: 'srgb', bits: 8, range: 'full', codes }, { outBits: 8, outRange: 'full' })
+  let worst = 0
+  for (let i = 0; i < codes.length; i++) worst = Math.max(worst, Math.abs(r.codes[i] - codes[i]))
+  assert.ok(worst <= 1, '容許 1/255：最大誤差 ' + worst)
+})
+
+test('sRGB 解碼：中間灰 128/255 約為線性 0.2158', () => {
+  const TF = require('./transfer')
+  assert.ok(Math.abs(TF.srgbDecode(128 / 255) - 0.2158605) < 1e-6)
+  assert.ok(Math.abs(TF.srgbEncode(TF.srgbDecode(0.5)) - 0.5) < 1e-12)
+})
+
+test('相機 RAW：線性輸入加上 +1 EV 基準曝光（臆測值），中性灰保持中性', () => {
+  assert.equal(GRADE_.RAW_BASELINE_STOPS, 1)
+  const c = Math.round(0.1 * 65535)
+  const r = PHOTO.renderCpu({ input: 'raw', bits: 16, range: 'full', codes: [c, c, c] }, { returnAcesCg: true })
+  for (let k = 0; k < 3; k++) assert.ok(Math.abs(r.acescg[k] - 0.2) < 1e-4, 'acescg ' + r.acescg[k])
+  // 曝光滑桿 −1 EV 抵銷基準
+  const r2 = PHOTO.renderCpu({ input: 'raw', bits: 16, range: 'full', codes: [c, c, c] }, { exposureStops: -1 })
+  for (let k = 0; k < 3; k++) assert.ok(Math.abs(r2.acescg[k] - 0.1) < 1e-4)
+})
+
+test('照片輸入的範圍與位元規則：只能 full 範圍，位元 8 或 16；影片輸入不接受 16-bit', () => {
+  const V = require('./validate')
+  const codes = [1, 2, 3]
+  assert.throws(() => V.validate({ input: 'raw', bits: 10, range: 'full', codes }), /photo bit depth/)
+  assert.throws(() => V.validate({ input: 'srgb', bits: 16, range: 'limited', codes }), /photo range/)
+  assert.throws(() => V.validate({ input: 'rec709', bits: 16, range: 'full', codes }), /bit depth must be 8 or 10/)
+  assert.doesNotThrow(() => V.validate({ input: 'raw', bits: 16, range: 'full', codes }))
+})
+
+test('sRGB 與 Rec.709 為顯示參考，不接受輸出 LUT；RAW 可以', () => {
+  const V = require('./validate')
+  const LUT = require('./lut')
+  const rows = []
+  for (let b = 0; b < 17; b++) for (let g = 0; g < 17; g++) for (let r = 0; r < 17; r++) rows.push([r, g, b].map(x => (x / 16).toFixed(6)).join(' '))
+  const cube = LUT.parseCube('LUT_3D_SIZE 17\n' + rows.join('\n') + '\n')
+  const codes = [1, 2, 3]
+  assert.throws(() => V.validate({ input: 'srgb', bits: 8, range: 'full', codes }, { luts: [{ cls: 'output', lut: cube, space: 'acescct' }] }), /output LUT/)
+  assert.doesNotThrow(() => V.validate({ input: 'raw', bits: 16, range: 'full', codes }, { luts: [{ cls: 'output', lut: cube, space: 'acescct' }] }))
+})

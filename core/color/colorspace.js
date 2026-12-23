@@ -13,6 +13,8 @@ const SPACES = {
   sgamut3cine: { prim: [[0.766, 0.275], [0.225, 0.8], [0.089, -0.087]], white: D65, cat: 'cat02' },
   sgamut3: { prim: [[0.73, 0.28], [0.14, 0.855], [0.1, -0.05]], white: D65, cat: 'cat02' },
   ap1: { prim: [[0.713, 0.293], [0.165, 0.83], [0.128, 0.044]], white: D60_ACES },
+  // ACES 2065-1 (AP0), the scene-linear space of camera RAW decoded with LibRaw -o 6. Same D60 white as AP1.
+  ap0: { prim: [[0.7347, 0.2653], [0.0, 1.0], [0.0001, -0.077]], white: D60_ACES, cat: 'bradford' },
 }
 
 function xyToXyz(x, y) {

@@ -107,12 +107,12 @@
             <h3>輸入色彩空間</h3>
             <div class="stline"><i class="dot warn" id="inDot"></i><span id="inStatus"></span></div>
             <p class="hint" id="inSuggest"></p>
-            <div class="radios" role="radiogroup" aria-label="輸入色彩空間">
+            <div class="radios" id="inRadios" role="radiogroup" aria-label="輸入色彩空間">
               <label class="opt"><input type="radio" name="inSp" value="slog3-cine"><span>S-Log3/S-Gamut3.Cine<small>XAVC 素材常見設定，建議先確認</small></span></label>
               <label class="opt"><input type="radio" name="inSp" value="slog3-s3"><span>S-Log3/S-Gamut3<small>對數曲線，S-Gamut3 色域比 S-Gamut3.Cine 寬</small></span></label>
               <label class="opt"><input type="radio" name="inSp" value="rec709"><span>Rec.709<small>已是顯示用色彩，不做色調映射</small></span></label>
             </div>
-            <div class="acts"><button type="button" class="btn btn--pri" id="btnConfirm">確認輸入色彩空間</button></div>
+            <div class="acts" id="inActs"><button type="button" class="btn btn--pri" id="btnConfirm">確認輸入色彩空間</button></div>
           </section>
 
           <section class="sec">

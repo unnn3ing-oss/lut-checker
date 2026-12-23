@@ -67,4 +67,13 @@ function cdl(rgb, p) {
   return sop.map(v => luma + p.sat * (v - luma))
 }
 
-module.exports = { WB_MIN_K, WB_MAX_K, exposureGain, wbMatrix, cdl, NEUTRAL_CDL, planckXy, planckDuvXy }
+// 相機 RAW 的基準曝光（臆測值，未經實機校正）：RAW 的線性資料在 -4（不自動提亮）輸出時偏暗，先加 +1 EV 作為起點，
+// 使用者可以再用曝光滑桿調整。這個值只套用在 'raw' 輸入，CPU 與 GPU 都以同一個常數計算。
+const RAW_BASELINE_STOPS = 1.0
+
+// 輸入的基準曝光（stops）：只有 RAW 有。
+function baselineStops(kind) {
+  return kind === 'raw' ? RAW_BASELINE_STOPS : 0
+}
+
+module.exports = { WB_MIN_K, WB_MAX_K, exposureGain, wbMatrix, cdl, NEUTRAL_CDL, planckXy, planckDuvXy, RAW_BASELINE_STOPS, baselineStops }

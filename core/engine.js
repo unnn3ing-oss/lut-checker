@@ -6,6 +6,11 @@ const { EventEmitter } = require('events')
 const crypto = require('crypto')
 const fs = require('fs'), os = require('os'), path = require('path')
 const { spawn } = require('child_process')
+const { isRawName, parsePpm, exifOrientation, iccDescription, colourWarning, ffmpegPhotoArgs, ffmpegRawScaleArgs, DCRAW_ARGS } = require('./photo')
+const CS = require('./color/colorspace')
+const { srgbEncode } = require('./color/transfer')
+const { exposureGain, baselineStops } = require('./color/grade')
+const { mul3 } = require('./color/math')
 const route = require('./route/route')
 
 const FFMPEG = process.env.FFMPEG || 'ffmpeg'
@@ -86,31 +91,89 @@ async function ffFrame(children, file, { rotate = 0, noAutorotate = false, colou
   return r.stdout
 }
 
-// RAW：用 simple_dcraw 取出內嵌預覽。在暫存資料夾內以符號連結操作，不會在原檔旁邊產生檔案。
-// 找不到 simple_dcraw（LibRaw）時回傳 NEED_LIBRAW；RAW 沒有內嵌預覽時回傳 NO_PREVIEW。
-async function rawFrame(children, file) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgl-raw-'))
+// 照片解碼（主程序）。RAW 用 LibRaw 的 dcraw_emu（-4 線性 16-bit、-h 半尺寸、-w 相機白平衡、-o 6 ACES AP0），再以 ffmpeg 縮放。
+// 其他格式用 ffmpeg（關閉自動旋轉，方向依 EXIF 自行處理）。HEIC 在 macOS 先用 sips 轉成暫存 PNG。
+// 結果：{ width, height, codes: Uint16Array（RGB，0–65535）, kind: 'raw' | 'srgb', icc, warning }。
+// 所有外部程式的輸出都放在暫存資料夾，原檔旁邊不會產生任何檔案。
+// 設定 DCRAW_EMU 時只使用該路徑（測試或自訂安裝）；否則依序找 PATH、Homebrew 的常見位置。
+const dcrawCandidates = () => (process.env.DCRAW_EMU ? [process.env.DCRAW_EMU] : ['dcraw_emu', '/opt/homebrew/bin/dcraw_emu', '/usr/local/bin/dcraw_emu'])
+const NEED_LIBRAW = '需要安裝 LibRaw（brew install libraw）'
+
+function tmpDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'cgl-photo-')) }
+
+// signal.cancelled 為 true 時不再啟動新的外部程式（已在執行的由 cancelPhoto 結束）
+async function photoDecode(children, file, signal = { cancelled: false }) {
+  const alive = () => { if (signal.cancelled) throw coded('CANCELLED', '已取消照片解碼') }
+  const tmp = tmpDir()
   try {
-    const name = 'src' + path.extname(file)
-    fs.symlinkSync(file, path.join(tmp, name))
-    const r = await runBin(children, process.env.SIMPLE_DCRAW || 'simple_dcraw', ['-e', name], { cwd: tmp })
-    if (r.missing) throw coded('NEED_LIBRAW', '需要 LibRaw（simple_dcraw）才能預覽 RAW')
-    const out = fs.readdirSync(tmp).find(n => n !== name && /\.(jpe?g|ppm|pgm|tiff?)$/i.test(n))
-    if (r.code !== 0 || !out) throw coded('NO_PREVIEW', '此 RAW 沒有可用的內嵌預覽')
-    return await ffFrame(children, path.join(tmp, out), {})
+    if (isRawName(file)) {
+      const name = 'src' + path.extname(file).toLowerCase()
+      fs.symlinkSync(file, path.join(tmp, name))
+      let r = null
+      for (const bin of dcrawCandidates()) {
+        alive()
+        r = await runBin(children, bin, [...DCRAW_ARGS, name], { cwd: tmp })
+        if (!r.missing) break
+      }
+      if (r.missing) throw coded('NEED_LIBRAW', NEED_LIBRAW)
+      const out = fs.readdirSync(tmp).find(n => n !== name && /\.ppm$/i.test(n))
+      if (r.code !== 0 || !out) throw coded('DECODE', '無法解碼此 RAW 檔案')
+      alive()
+      const scaled = await runBin(children, FFMPEG, ffmpegRawScaleArgs(path.join(tmp, out)))
+      if (scaled.code !== 0 || !scaled.stdout.length) throw coded('DECODE', '無法縮放 RAW 影像')
+      return { ...parsePpm(scaled.stdout), kind: 'raw', icc: null, warning: null }
+    }
+    let src = file
+    if (['.heic', '.heif'].includes(path.extname(file).toLowerCase()) && process.platform === 'darwin') {
+      const png = path.join(tmp, 'frame.png')
+      alive()
+      const r = await runBin(children, 'sips', ['-s', 'format', 'png', file, '--out', png])
+      if (r.code !== 0 || !fs.existsSync(png)) throw coded('DECODE', '無法解碼此照片')
+      src = png
+    }
+    const buf = fs.readFileSync(src)
+    const orientation = exifOrientation(buf)
+    const icc = iccDescription(buf)
+    alive()
+    const r = await runBin(children, FFMPEG, ffmpegPhotoArgs(src, orientation))
+    if (r.code !== 0 || !r.stdout.length) throw coded('DECODE', '無法解碼此照片')
+    return { ...parsePpm(r.stdout), kind: 'srgb', icc, warning: colourWarning(icc) }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 }
 
-// HEIC：macOS 用 sips 轉成 PNG，輸出在暫存資料夾，不在原檔旁邊。其他平台交給 ffmpeg 嘗試。
-async function heicFrame(children, file) {
-  if (process.platform !== 'darwin') return ffFrame(children, file, {})
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgl-heic-'))
+// RAW 沒有 WebGPU 時的 2D 預覽：不能直接當 sRGB 顯示（線性 AP0 會偏暗）。
+// 與 GPU 路徑相同的基準：AP0 → 線性 sRGB（矩陣）→ 基準曝光（RAW_BASELINE）→ sRGB 編碼，超出範圍截止。
+let RAW_TO_SRGB = null
+function rawToSrgbMatrix () {
+  if (!RAW_TO_SRGB) RAW_TO_SRGB = mul3(CS.fromAcesCg('rec709'), CS.toAcesCg('ap0'))
+  return RAW_TO_SRGB
+}
+function photoBody8 (data) {
+  const n = data.width * data.height
+  const body = Buffer.alloc(n * 3)
+  const c = data.codes
+  if (data.kind !== 'raw') {
+    for (let i = 0; i < n * 3; i++) body[i] = Math.round(c[i] / 257) // 16-bit → 8-bit：255 對應 255
+    return body
+  }
+  const M = rawToSrgbMatrix()
+  const gain = exposureGain(baselineStops('raw'))
+  const enc = v => Math.round(srgbEncode(Math.min(1, Math.max(0, v))) * 255)
+  for (let p = 0; p < n; p++) {
+    const r = c[p * 3] / 65535 * gain, g = c[p * 3 + 1] / 65535 * gain, b = c[p * 3 + 2] / 65535 * gain
+    body[p * 3] = enc(M[0] * r + M[1] * g + M[2] * b)
+    body[p * 3 + 1] = enc(M[3] * r + M[4] * g + M[5] * b)
+    body[p * 3 + 2] = enc(M[6] * r + M[7] * g + M[8] * b)
+  }
+  return body
+}
+async function photoFrame(children, data) {
+  const tmp = tmpDir()
   try {
-    const out = path.join(tmp, 'frame.png')
-    const r = await runBin(children, 'sips', ['-s', 'format', 'png', file, '--out', out])
-    if (r.code !== 0 || !fs.existsSync(out)) throw coded('DECODE', '無法產生預覽畫面')
+    const out = path.join(tmp, 'frame.ppm')
+    fs.writeFileSync(out, Buffer.concat([Buffer.from(`P6\n${data.width} ${data.height}\n255\n`), photoBody8(data)]))
     return await ffFrame(children, out, {})
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -429,6 +492,7 @@ function createEngine(opts = {}) {
 
   async function remove(id) {
     const rec = need(id)
+    cancelPhoto(id)
     abortRec(rec, 'remove')
     items.delete(id) // 先從清單移除，再等待工作結束
     byReal.delete(rec.real)
@@ -466,16 +530,53 @@ function createEngine(opts = {}) {
   async function frame(id) {
     const rec = need(id)
     const v = view(rec)
-    if (rec.photo) {
-      if (rec.raw) return rawFrame(children, rec.originalPath)
-      if (['.heic', '.heif'].includes(path.extname(rec.originalPath).toLowerCase())) return heicFrame(children, rec.originalPath)
-      return ffFrame(children, rec.originalPath, {})
-    }
+    if (rec.photo) return photoFrame(children, await decodeShared(rec))
+
     if (v.preview === 'proxy' && rec.proxyPath) {
       const rotate = rec.source ? rec.source.rotation : 0
       return ffFrame(children, rec.proxyPath, { rotate, noAutorotate: true, colour: colourOf(rec.source), plain: true })
     }
     return ffFrame(children, rec.originalPath, { colour: colourOf(rec.source), plain: true })
+  }
+
+  // 照片解碼：同一素材同一版本只解一次（frame 與 photo 共用進行中的工作）；只快取最近一張。
+  // 檔案大小或修改時間改變時視為新版本。cancelPhoto 會結束該素材進行中的解碼（外部程式全部結束）。
+  const photoJobs = new Map() // 素材 id -> { key, kids, cancelled, promise }
+  let lastPhoto = null
+  function cancelPhoto(id) {
+    const k = String(id)
+    const job = photoJobs.get(k)
+    if (!job) return false
+    job.cancelled = true
+    photoJobs.delete(k)
+    for (const c of job.kids) { c.kill('SIGCONT'); c.kill('SIGKILL') }
+    return true
+  }
+  function decodeShared(rec) {
+    const st = fs.statSync(rec.originalPath)
+    const key = [rec.id, st.size, st.mtimeMs].join('|')
+    const k = String(rec.id)
+    const job = photoJobs.get(k)
+    if (job && job.key === key) return job.promise
+    if (job) cancelPhoto(k)
+    if (lastPhoto && lastPhoto.key === key) return Promise.resolve(lastPhoto.data)
+    const next = { key, kids: new Set(), cancelled: false, promise: null }
+    next.promise = photoDecode(next.kids, rec.originalPath, next).then(data => {
+      if (next.cancelled) throw coded('CANCELLED', '已取消照片解碼')
+      lastPhoto = { key, data }
+      return data
+    }, err => {
+      throw next.cancelled ? coded('CANCELLED', '已取消照片解碼') : err
+    }).finally(() => {
+      if (photoJobs.get(k) === next) photoJobs.delete(k)
+    })
+    photoJobs.set(k, next)
+    return next.promise
+  }
+  async function photo(id) {
+    const rec = need(id)
+    if (!rec.photo) throw coded('NOT_PHOTO', '這不是照片')
+    return decodeShared(rec)
   }
 
   function add(paths) {
@@ -485,6 +586,7 @@ function createEngine(opts = {}) {
 
   async function close() {
     closed = true
+    for (const id of Array.from(photoJobs.keys())) cancelPhoto(id)
     const pending = []
     for (const rec of items.values()) {
       abortRec(rec, 'close')
@@ -497,8 +599,8 @@ function createEngine(opts = {}) {
 
   return Object.assign(ee, {
     add, list: () => Array.from(items.values(), view), cancel, buildProxy, remeasure, deleteProxy, remove, setPreview, frame, close,
-    hold, playSource,
+    hold, playSource, photo, cancelPhoto,
   })
 }
 
-module.exports = { createEngine }
+module.exports = { createEngine, photoBody8 }

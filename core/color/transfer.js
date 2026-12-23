@@ -39,4 +39,17 @@ function bt1886Encode(L) {
   return L < 0 ? -Math.pow(-L, 1 / 2.4) : Math.pow(L, 1 / 2.4)
 }
 
-module.exports = { slog3Decode, slog3Encode, acescctEncode, acescctDecode, CCT_Y_BRK, bt1886Decode, bt1886Encode }
+// IEC 61966-2-1 sRGB. Odd-symmetric like bt1886 so out-of-range values invert.
+function srgbDecode(v) {
+  const a = Math.abs(v)
+  const y = a <= 0.04045 ? a / 12.92 : Math.pow((a + 0.055) / 1.055, 2.4)
+  return v < 0 ? -y : y
+}
+
+function srgbEncode(L) {
+  const a = Math.abs(L)
+  const y = a <= 0.0031308 ? 12.92 * a : 1.055 * Math.pow(a, 1 / 2.4) - 0.055
+  return L < 0 ? -y : y
+}
+
+module.exports = { slog3Decode, slog3Encode, acescctEncode, acescctDecode, CCT_Y_BRK, bt1886Decode, bt1886Encode, srgbDecode, srgbEncode }

@@ -267,3 +267,52 @@ test('LUT 紀錄分開保存格線大小（grid）與檔案位元組（size）',
   assert.equal(lut.grid, 17)
   assert.ok(lut.size > 17, 'size 是檔案位元組')
 })
+
+// ---- 照片：輸入由素材決定（自動確認），位元 16、範圍 full；影片不能使用照片輸入 ----
+test('照片（RAW）：自動設為相機 RAW 並確認，不需要確認步驟，參數以 16-bit 打包', () => {
+  const b = new CC.GradeBook(path.join(dir, 'photo-raw.json'))
+  const media = { size: 500, mtimeMs: 1700000000000 }
+  const v = b.view('p-raw', null, { range: 'full', media, photo: 'raw' })
+  assert.equal(v.grade.input, 'raw')
+  assert.equal(v.grade.confirmed, true)
+  assert.ok(v.gpu.params, '有參數')
+  assert.equal(b.grade('p-raw').input, 'raw', '自動設定寫入設定，之後的滑桿才會沿用')
+  b.set('p-raw', { exp: 1 })
+  assert.equal(b.grade('p-raw').input, 'raw')
+})
+
+test('照片（sRGB）：自動設為 sRGB；輸出型 LUT 不適用，給出說明', () => {
+  const b = new CC.GradeBook(path.join(dir, 'photo-srgb.json'))
+  const media = { size: 700, mtimeMs: 1700000000000 }
+  const v = b.view('p-srgb', null, { range: 'full', media, photo: 'srgb' })
+  assert.equal(v.grade.input, 'srgb')
+  assert.equal(v.grade.confirmed, true)
+  assert.ok(v.gpu.params)
+  const cube = writeCube('photo-out.cube', cubeText(17))
+  b.loadLut('p-srgb', cube)
+  b.set('p-srgb', { lutCls: 'output', lutSpace: 'acescct' })
+  const w = b.view('p-srgb', null, { range: 'full', media, photo: 'srgb' })
+  assert.match(w.grade.lutNote, /輸出型 LUT 不適用於顯示參考/)
+})
+
+test('照片檔案改變：沒有確認步驟，改為採用新的檔案識別並套用目前的設定（說明）', () => {
+  const b = new CC.GradeBook(path.join(dir, 'photo-change.json'))
+  const media1 = { size: 900, mtimeMs: 1700000000000 }
+  b.view('p-chg', null, { range: 'full', media: media1, photo: 'srgb' })
+  b.set('p-chg', { exp: 0.5 })
+  const media2 = { size: 901, mtimeMs: 1700000100000 }
+  const v = b.view('p-chg', null, { range: 'full', media: media2, photo: 'srgb' })
+  assert.ok(v.gpu.params, '仍然套用')
+  assert.match(v.grade.mediaNote, /照片檔案已變更/)
+  assert.equal(b.grade('p-chg').media.size, 901, '新的檔案識別已記錄')
+})
+
+test('影片不能使用照片的輸入：回到預設且未確認', () => {
+  const b = new CC.GradeBook(path.join(dir, 'video-not-photo.json'))
+  const media = { size: 1200, mtimeMs: 1700000000000 }
+  b.set('v-x', { input: 'raw', confirmed: true }, { media })
+  const v = b.view('v-x', null, { range: 'limited', media })
+  assert.equal(v.grade.input, CC.DEFAULT_INPUT)
+  assert.equal(v.grade.confirmed, false)
+  assert.equal(v.grade.mediaNote, '')
+})

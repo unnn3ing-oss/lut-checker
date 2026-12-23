@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('cgl', {
   remove: id => ipcRenderer.invoke('engine:remove', id),
   setPreview: (id, mode) => ipcRenderer.invoke('engine:setPreview', id, mode),
   frame: id => ipcRenderer.invoke('engine:frame', id),
+  photoGet: id => ipcRenderer.invoke('photo:get', id),
+  photoCancel: id => ipcRenderer.invoke('photo:cancel', id),
   colorShaders: () => ipcRenderer.invoke('color:shaders'),
   gradeGet: (id, haveKey) => ipcRenderer.invoke('grade:get', id, haveKey),
   gradeSet: (id, patch, opts) => ipcRenderer.invoke('grade:set', id, patch, opts),

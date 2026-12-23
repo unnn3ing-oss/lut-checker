@@ -266,6 +266,20 @@ fn lookup(e: vec3f) -> vec3f {
       frame = true; planesValid = false; yuvValid = true
     }
 
+    // 照片：16-bit 碼值（RGB，0–65535）正規化為 0–1 後寫入輸入緩衝。sRGB 為編碼值，RAW 為線性值（與 core/color 的 srgb／raw 輸入相同）。
+    // 照片沒有 YUV 平面，因此只走精確路徑（exact）；拖曳時也一樣。
+    function loadPhoto(codes, width, height) {
+      ensure(width, height)
+      const n = width * height
+      const px = new Float32Array(n * 4)
+      const k = 1 / 65535
+      for (let i = 0; i < n; i++) {
+        px[i * 4] = codes[i * 3] * k; px[i * 4 + 1] = codes[i * 3 + 1] * k; px[i * 4 + 2] = codes[i * 3 + 2] * k; px[i * 4 + 3] = 1
+      }
+      device.queue.writeBuffer(bufA, 0, px)
+      frame = true; planesValid = false; yuvValid = true
+    }
+
     // 設定調色參數（主程序 pack() 的結果）。luts 只在 LUT 改變時才有；key 為 'none' 時表示 LUT 已移除。
     // 參數或 LUT 改變時只標記需要重新烘焙；實際烘焙在下一次以 lut 模式繪製時做（每張畫面最多一次）。
     function setGrade({ params, luts, lutKey: key, lutDomain = null }) {
@@ -521,7 +535,7 @@ fn lookup(e: vec3f) -> vec3f {
     }
 
     return {
-      setColour, upload, loadRgbForTest, setGrade, present, readback, readbackFloat, measure,
+      setColour, upload, loadRgbForTest, loadPhoto, setGrade, present, readback, readbackFloat, measure,
       hasGrade: () => !!gradePipe, lutKey: () => lutKey, lutN: LUT_N, lutDomain: () => domKey.split(',').map(Number),
       // 診斷：present 的 GPU 時間（毫秒，指數平滑）與來源（timestamp 或 wall）
       stats: () => ({ ms: timing.ms, n: timing.n, bakes: timing.bakes, source: timing.source }),

@@ -44,13 +44,14 @@ function pack(input, opts = {}) {
     f[W.offset + c] = v.cdl.offset[c]
     f[W.power + c] = v.cdl.power[c]
   }
-  f[W.misc] = GRADE.exposureGain(v.exposureStops)
+  f[W.misc] = GRADE.exposureGain(v.exposureStops + GRADE.baselineStops(v.spec.kind))
   f[W.misc + 1] = v.cdl.sat
   const [curveA, curveB] = R.curveAffine(v.bits, v.range) // S-Log3 曲線輸入：y = a + b·E′（限制範圍時為 (64+876E′)/1023）
   f[W.misc + 2] = curveA
   f[W.misc + 3] = curveB
 
-  let flags = v.spec.kind === 'slog3' ? 1 : 0
+  // flags: bit0 S-Log3 input, bit4 sRGB input, bit5 linear (RAW) input; bits1–3 LUTs (see pipeline.wgsl)
+  let flags = v.spec.kind === 'slog3' ? 1 : v.spec.kind === 'srgb' ? 16 : v.spec.kind === 'raw' ? 32 : 0
   const lutsList = []
   let total = 0
   const place = (cls, offWord, sizeWord, minW, maxW, bit) => {

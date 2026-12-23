@@ -4,7 +4,7 @@
 // full: 0 .. 2^b - 1.
 
 function checkBits(bits) {
-  if (bits !== 8 && bits !== 10) throw Error('unsupported bit depth: ' + bits)
+  if (bits !== 8 && bits !== 10 && bits !== 16) throw Error('unsupported bit depth: ' + bits)
 }
 
 function checkRange(range) {

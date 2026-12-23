@@ -22,7 +22,7 @@ struct Params {
   offset: vec4<f32>,
   power: vec4<f32>,
   misc: vec4<f32>,          // x: exposure gain, y: saturation, z: S-Log3 curve offset a, w: curve scale b (y = a + b·E′)
-  flags: vec4<u32>,         // x: bit0 S-Log3 input, bit1 scene LUT, bit2 output LUT, bit3 display LUT
+  flags: vec4<u32>,         // x: bit0 S-Log3 input, bit1 scene LUT, bit2 output LUT, bit3 display LUT, bit4 sRGB input, bit5 linear (RAW) input
   scene: vec4<u32>,         // x: offset into luts, y: grid size, z: space (0 ACEScct, 1 S-Log3)
   output_lut: vec4<u32>,    // same fields
   display_lut: vec4<u32>,   // x: offset, y: grid size
@@ -63,6 +63,20 @@ fn slog3_encode(x: f32) -> f32 {
     return (420.0 + log2((x + 0.01) / 0.19) * LOG10_2 * 261.5) / 1023.0;
   }
   return (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0;
+}
+
+fn srgb_decode(v: f32) -> f32 {
+  let a = abs(v);
+  var y: f32;
+  if (a <= 0.04045) { y = a / 12.92; } else { y = pow((a + 0.055) / 1.055, 2.4); }
+  return sign(v) * y;
+}
+
+fn srgb_encode(l: f32) -> f32 {
+  let a = abs(l);
+  var y: f32;
+  if (a <= 0.0031308) { y = 12.92 * a; } else { y = 1.055 * pow(a, 1.0 / 2.4) - 0.055; }
+  return sign(l) * y;
 }
 
 fn bt1886_decode(v: f32) -> f32 {
@@ -159,9 +173,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= arrayLength(&src_buf)) { return; }
   let v = src_buf[i].xyz;
   let slog = (P.flags.x & 1u) != 0u;
+  let srgb = (P.flags.x & 16u) != 0u;
+  let raw = (P.flags.x & 32u) != 0u;
   var lin: vec3<f32>;
   if (slog) {
     lin = slog3_dec3(vec3<f32>(P.misc.z) + P.misc.w * v);
+  } else if (srgb) {
+    lin = vec3<f32>(srgb_decode(v.x), srgb_decode(v.y), srgb_decode(v.z));
+  } else if (raw) {
+    lin = v; // 相機 RAW：線性
   } else {
     lin = vec3<f32>(bt1886_decode(v.x), bt1886_decode(v.y), bt1886_decode(v.z));
   }
@@ -179,7 +199,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     acesg = cct_decode3(cct);
   }
   var disp: vec3<f32>;
-  if (slog) {
+  if (slog || raw) {
     if ((P.flags.x & 4u) != 0u) {
       var x: vec3<f32>;
       if (P.output_lut.z == 0u) {
@@ -194,7 +214,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   } else {
     let l = mv(P.from_aces709, acesg);
-    disp = vec3<f32>(bt1886_encode(l.x), bt1886_encode(l.y), bt1886_encode(l.z));
+    if (srgb) {
+      disp = vec3<f32>(srgb_encode(l.x), srgb_encode(l.y), srgb_encode(l.z));
+    } else {
+      disp = vec3<f32>(bt1886_encode(l.x), bt1886_encode(l.y), bt1886_encode(l.z));
+    }
   }
   if ((P.flags.x & 8u) != 0u) {
     disp = tetra(P.display_lut.x, P.display_lut.y, P.disp_min.xyz, P.disp_max.xyz, disp);

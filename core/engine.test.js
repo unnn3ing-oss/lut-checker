@@ -65,6 +65,22 @@ test('照片不測速，state 為 photo，frame 回傳 PNG', { skip: !HAVE_FFMPE
   await e.close()
 })
 
+test('photo()：JPEG 解為 16-bit sRGB，直向照片長邊縮到 2048（方向由 photo.test.js 驗證）', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = tmp('eng-photo16-')
+  // 3000×4000 直向：長邊應縮到 2048（寬 1536、高 2048）
+  const jpg = ffmake(dir, 'portrait.jpg', ['-f', 'lavfi', '-i', 'color=c=0x808080:size=3000x4000', '-frames:v', '1'])
+  const e = createEngine({ cacheDir: path.join(dir, 'cache'), probeFn: speedProbe([]) })
+  const [it] = e.add([jpg])
+  await waitFor(e, it.id, x => x.state === 'photo')
+  const d = await e.photo(it.id)
+  assert.equal(d.kind, 'srgb')
+  assert.equal(d.width, 1536)
+  assert.equal(d.height, 2048)
+  assert.equal(d.codes.length, 1536 * 2048 * 3)
+  assert.equal(d.warning, null)
+  await e.close()
+})
+
 test('直接播放：state direct，preview 為 original，沒有代理檔', { skip: !HAVE_FFMPEG }, async () => {
   const dir = tmp('eng-direct-')
   const f = small(dir, 'fast.mov')
@@ -270,21 +286,22 @@ test('測速期間暫停轉檔的 ffmpeg（SIGSTOP），測完繼續（SIGCONT�
   await e.close()
 })
 
-test('RAW 與 ORF：照片不測速；找不到 simple_dcraw 時預覽失敗並回傳 NEED_LIBRAW', async () => {
+test('RAW 與 ORF：照片不測速；找不到 dcraw_emu 時解碼失敗並回傳 NEED_LIBRAW（含安裝提示）', async () => {
   const dir = tmp('eng-libraw-')
   const fake = path.join(dir, 'x.orf')
   fs.writeFileSync(fake, 'not really raw')
-  const prev = process.env.SIMPLE_DCRAW
-  process.env.SIMPLE_DCRAW = path.join(dir, 'no-such-simple_dcraw')
+  const prev = process.env.DCRAW_EMU
+  process.env.DCRAW_EMU = path.join(dir, 'no-such-dcraw_emu')
   try {
     const e = createEngine({ cacheDir: path.join(dir, 'cache') })
     const [it] = e.add([fake])
     assert.equal(it.state, 'photo')
-    await assert.rejects(e.frame(it.id), err => err.code === 'NEED_LIBRAW')
+    await assert.rejects(e.frame(it.id), err => err.code === 'NEED_LIBRAW' && /brew install libraw/.test(err.message))
+    await assert.rejects(e.photo(it.id), err => err.code === 'NEED_LIBRAW')
     await e.close()
   } finally {
-    if (prev === undefined) delete process.env.SIMPLE_DCRAW
-    else process.env.SIMPLE_DCRAW = prev
+    if (prev === undefined) delete process.env.DCRAW_EMU
+    else process.env.DCRAW_EMU = prev
   }
 })
 
@@ -340,3 +357,42 @@ test('重新測速後進入轉檔，取消時為 cancelled 並寫入 no-proxy �
   await e.close()
 })
 
+
+// ---- 照片解碼：共用、可取消；8-bit 255 → 255；RAW 備用預覽不會偏暗 ----
+test('photo()：同一素材同時要求只解碼一次（共用結果）', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = tmp('eng-photo-share-')
+  const jpg = ffmake(dir, 'share.jpg', ['-f', 'lavfi', '-i', 'color=c=0x808080:size=640x480', '-frames:v', '1'])
+  const e = createEngine({ cacheDir: path.join(dir, 'cache'), probeFn: speedProbe([]) })
+  const [it] = e.add([jpg])
+  await waitFor(e, it.id, x => x.state === 'photo')
+  const [a, b] = await Promise.all([e.photo(it.id), e.photo(it.id)])
+  assert.equal(a, b, '同一次解碼的結果')
+  await e.close()
+})
+
+test('cancelPhoto：進行中的解碼以 CANCELLED 結束，不影響之後的重新解碼', { skip: !HAVE_FFMPEG }, async () => {
+  const dir = tmp('eng-photo-cancel-')
+  const jpg = ffmake(dir, 'cancel.jpg', ['-f', 'lavfi', '-i', 'testsrc=size=2000x1500:rate=1', '-frames:v', '1'])
+  const e = createEngine({ cacheDir: path.join(dir, 'cache'), probeFn: speedProbe([]) })
+  const [it] = e.add([jpg])
+  await waitFor(e, it.id, x => x.state === 'photo')
+  const p = e.photo(it.id)
+  assert.equal(e.cancelPhoto(it.id), true, '有進行中的解碼')
+  await assert.rejects(p, err => err.code === 'CANCELLED')
+  const d = await e.photo(it.id)
+  assert.equal(d.kind, 'srgb', '重新要求時會再解碼')
+  await e.close()
+})
+
+test('photoBody8：8-bit 255 對應 255，RAW 線性值經矩陣與 sRGB 編碼（不是偏暗的線性值）', () => {
+  const { photoBody8 } = require('./engine')
+  const white = photoBody8({ kind: 'srgb', width: 1, height: 1, codes: Uint16Array.from([65535, 65535, 65535]) })
+  assert.deepEqual([...white], [255, 255, 255])
+  const mid = photoBody8({ kind: 'srgb', width: 1, height: 1, codes: Uint16Array.from([128 * 257, 128 * 257, 128 * 257]) })
+  assert.deepEqual([...mid], [128, 128, 128])
+  // RAW 中性灰 0.1（線性）+ 基準 +1 EV = 0.2 → sRGB 約 124；若直接當 sRGB 顯示只會得到約 89
+  const v = 0.1 * 65535
+  const raw = photoBody8({ kind: 'raw', width: 1, height: 1, codes: Uint16Array.from([v, v, v]) })
+  assert.ok(Math.abs(raw[0] - 124) <= 1, '約 124，實際 ' + raw[0])
+  assert.equal(raw[0], raw[1]); assert.equal(raw[1], raw[2])
+})

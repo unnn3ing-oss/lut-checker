@@ -29,6 +29,7 @@ const S = {
   items: [], selId: null, popOpen: false, detOpen: false, dlgId: null,
   tools: { ok: true, message: '' }, error: '',
   stage: { key: '', bitmap: null, token: 0, err: '' },
+  photo: { id: null, ready: false, loading: false, token: 0, err: '', dims: new Map(), info: new Map() }, // 照片（GPU）：載入狀態、尺寸與色彩資訊
   thumbs: new Map(), thumbReq: new Set(),
   pointer: false, deferred: false, timer: 0,
   gpu: { ok: false, message: '', api: null }, // WebGPU 繪製（影片）；不可用時只顯示靜態畫格
@@ -134,12 +135,82 @@ function drawStage () {
   const w = box.clientWidth, h = box.clientHeight;
   if (w > 0 && h > 0) drawFrame($('#stage'), S.stage.bitmap, w, h);
 }
+/* 照片（GPU）：photo:get 取得 16-bit 資料後交給 GPU；切換素材時以序號忽略過期的載入。 */
+const isPhotoItem = it => !!it && it.state === 'photo';
+const photoReady = it => !!it && S.photo.id === it.id && S.photo.ready;
+function ensurePhoto (it) {
+  // 不重新請求的情況：載入中、已失敗（等待重新選取才再試，避免重試迴圈）、或已在 GPU 上且仍是目前的畫面
+  if (S.photo.id === it.id) {
+    if (S.photo.loading || S.photo.err) return;
+    if (S.photo.ready && frameOwned(it)) return;
+  }
+  const token = ++S.photo.token;
+  S.photo.id = it.id; S.photo.ready = false; S.photo.loading = true; S.photo.err = '';
+  api.photoGet(it.id).then(d => {
+    if (token !== S.photo.token) return;
+    S.photo.loading = false;
+    S.photo.dims.set(String(it.id), { w: d.width, h: d.height });
+    S.photo.info.set(String(it.id), { kind: d.kind, icc: d.icc || '', warning: d.warning || '' });
+    // 載入完成前已切換到其他素材：不寫入 GPU（會蓋掉其他畫面），之後重新選取時再載入
+    if (!sameId(S.selId, it.id)) { S.photo.ready = false; return; }
+    if (!S.gpu.api) throw new Error('此環境沒有 WebGPU，無法顯示照片');
+    S.gpu.api.loadPhoto(d.codes, d.width, d.height);
+    S.still.key = ''; // GPU 的輸入緩衝已改為照片，影片靜態畫格需要重新產生
+    S.gpu.frameId = it.id;
+    S.photo.ready = true;
+    const c = $('#gpuStage');
+    c.width = d.width; c.height = d.height;
+    loadGrade();
+    renderAll();
+  }).catch(err => {
+    if (token !== S.photo.token) return;
+    S.photo.loading = false;
+    S.photo.err = frameErr(err);
+    announce('無法讀取照片：' + S.photo.err);
+    renderAll();
+  });
+}
+function renderPhoto (it) {
+  const stage = $('#stageWrap'), card = $('#msgCard'), badge = $('#badge'), ph = $('#ph');
+  const canvas2d = $('#stage'), gpuCanvas = $('#gpuStage');
+  if (!S.gpu.ok) {
+    // 沒有 WebGPU：2D 預覽（engine.frame 的 PNG），不調色
+    ensureStage(it);
+    canvas2d.hidden = false; gpuCanvas.hidden = true;
+    if (S.stage.err) {
+      stage.hidden = true; badge.hidden = true; ph.hidden = true; card.hidden = false;
+      card.innerHTML = '<p class="h2">無法取得畫格</p><p>' + esc(S.stage.err) + '</p>';
+      return;
+    }
+    card.hidden = true; stage.hidden = false; ph.hidden = true;
+    badge.hidden = false; badge.className = 'badge'; badge.innerHTML = '<span>靜態照片 · 原檔 · 無 WebGPU，不套用調色</span>';
+    layoutStage(it);
+    drawStage();
+    return;
+  }
+  ensurePhoto(it);
+  if (S.photo.err && sameId(S.photo.id, it.id)) {
+    stage.hidden = true; badge.hidden = true; ph.hidden = true; card.hidden = false;
+    card.innerHTML = '<p class="h2">無法讀取照片</p><p>' + esc(S.photo.err) + '</p>';
+    return;
+  }
+  canvas2d.hidden = true; gpuCanvas.hidden = false;
+  card.hidden = true; stage.hidden = false;
+  layoutStage(it);
+  const ready = photoReady(it);
+  ph.hidden = ready; ph.textContent = '讀取照片中…';
+  const info = S.photo.info.get(String(it.id));
+  badge.hidden = false; badge.className = 'badge';
+  badge.innerHTML = '<span>' + esc('靜態照片 · 原檔 · ' + (info && info.kind === 'raw' ? '相機 RAW（ACES AP0 解碼）' : 'sRGB')) + '</span>';
+}
+
 function layoutStage (it) {
   const v = $('#viewer'), W = v.clientWidth - 48, H = v.clientHeight - 64;
   if (W <= 0 || H <= 0) return;
   const s = it && it.source;
-  let ar = s && s.width && s.height ? s.width / s.height : 16 / 9;
-  if (isQuarterTurn(it)) ar = 1 / ar;
+  const pd = it && it.state === 'photo' ? S.photo.dims.get(String(it.id)) : null;
+  let ar = pd && pd.w && pd.h ? pd.w / pd.h : s && s.width && s.height ? s.width / s.height : 16 / 9;
+  if (!pd && isQuarterTurn(it)) ar = 1 / ar;
   let w = W, h = W / ar;
   if (h > H) { h = H; w = H * ar; }
   const box = $('#stageWrap');
@@ -155,7 +226,7 @@ const thumbQueue = [];
 const thumbFailed = new Set(); // 失敗過的縮圖不再重試，直到素材被移除
 function thumbFor (it) {
   const k = String(it.id);
-  if (S.thumbs.has(k) || S.thumbReq.has(k) || thumbFailed.has(k) || !it.source || isJudging(it) || it.state === 'unsupported') return;
+  if (S.thumbs.has(k) || S.thumbReq.has(k) || thumbFailed.has(k) || (!it.source && !isPhotoItem(it)) || isJudging(it) || it.state === 'unsupported') return;
   S.thumbReq.add(k);
   thumbQueue.push(it.id);
 }
@@ -170,7 +241,7 @@ function pumpThumbs () {
       if (!find(id)) { bm.close(); return; }
       S.thumbs.set(k, bm);
       paintThumbs();
-    }).catch(() => { thumbFailed.add(k); }).finally(() => {
+    }).catch(err => { if (errText(err).indexOf('CANCELLED') < 0) thumbFailed.add(k); }).finally(() => {
       thumbRunning--;
       S.thumbReq.delete(k);
       pumpThumbs();
@@ -329,7 +400,10 @@ function renderInspector () {
       '<dt>色彩標記</dt><dd>' + esc(marks.length ? marks.join(' · ') : '未標記') + '</dd><dt>讀取來源</dt><dd>原檔</dd></dl>' +
       '<p class="hint">色彩與旋轉資訊一律讀自原檔。代理檔不保證保留這些標記，匯出也一律從原檔進行。</p></section>';
   } else if (isPhoto) {
-    colourSec = '<section class="sec"><h3>色彩資訊</h3><dl class="kv"><dt>色彩資訊</dt><dd>' + (isRaw(it) ? '讀自原檔（RAW）' : '讀自原檔') + '</dd></dl></section>';
+    const pi = S.photo.info.get(String(it.id)) || {};
+    colourSec = '<section class="sec"><h3>色彩資訊</h3><dl class="kv"><dt>解碼</dt><dd>' + (isRaw(it) ? '相機 RAW：線性，ACES AP0（LibRaw -o 6）' : 'sRGB（非 sRGB 描述檔會顯示警告）') +
+      '</dd><dt>色彩描述檔</dt><dd>' + esc(pi.icc || '未內嵌（視為 sRGB）') + '</dd></dl>' +
+      (pi.warning ? '<p class="hint">' + esc(pi.warning) + '</p>' : '') + '</section>';
   }
 
   // 詳細資訊（僅影片且有測速結果）
@@ -391,6 +465,7 @@ function renderViewer () {
     return;
   }
 
+  if (isPhotoItem(it)) return renderPhoto(it);
   layoutStage(it);
   const gpu = gpuMode(it);
   const P = S.play;
@@ -442,6 +517,16 @@ function keyOf (el) { return el.dataset.key || (el.dataset.act ? el.dataset.act 
 function visible (el) { return el.getClientRects().length > 0 && !el.disabled; }
 function renderAll () {
   if (!find(S.selId)) S.selId = S.items.length ? S.items[0].id : null; // 素材由引擎事件加入時，自動選第一項
+  // 選取改變：照片的錯誤訊息清除（重新選取時才會再試一次）；切換離開仍在載入的照片時結束其解碼
+  const selKey = S.selId == null ? '' : String(S.selId);
+  if (selKey !== S.photo.lastSel) {
+    S.photo.lastSel = selKey;
+    S.photo.err = '';
+    if (S.photo.loading && S.photo.id != null && String(S.photo.id) !== selKey) {
+      S.photo.token++; S.photo.loading = false;
+      api.photoCancel(S.photo.id).catch(() => {});
+    }
+  }
   checkPlayTarget();
   const a = document.activeElement;
   const panel = a && a.closest ? a.closest('[data-panel]') : null;
@@ -900,7 +985,7 @@ const GP = {
   k: { min: 2000, max: 12000, step: 50, dec: 0, label: '色溫', fmt: v => v + 'K' },
   tint: { min: -100, max: 100, step: 1, dec: 0, def: 0, label: '色調', fmt: v => (v > 0 ? '+' : '') + v },
 };
-const INPUT_NAME = { 'slog3-cine': 'S-Log3/S-Gamut3.Cine', 'slog3-s3': 'S-Log3/S-Gamut3', rec709: 'Rec.709' };
+const INPUT_NAME = { 'slog3-cine': 'S-Log3/S-Gamut3.Cine', 'slog3-s3': 'S-Log3/S-Gamut3', rec709: 'Rec.709', srgb: 'sRGB', raw: '相機 RAW' };
 const LUT_CLS_NAME = { scene: '場景型', output: '輸出型', display: '顯示域' };
 const LUT_SPACE_NAME = { acescct: 'ACEScct', 'slog3-sgamut3cine': 'S-Log3 S-Gamut3.Cine', 'slog3-sgamut3': 'S-Log3 S-Gamut3', display: '顯示值' };
 const SUGGEST_TEXT = '建議：S-Log3/S-Gamut3.Cine（僅供參考，需由你確認）';
@@ -933,7 +1018,11 @@ function presentSoon () {
 function gradeLockReason () {
   const it = sel();
   if (!it) return '尚未選取素材';
-  if (it.state === 'photo') return '照片調色尚未支援';
+  if (it.state === 'photo') {
+    if (!S.gpu.ok) return S.gpu.message || '此環境沒有 WebGPU，無法調色';
+    if (S.photo.err && sameId(S.photo.id, it.id)) return '照片無法讀取，不能調色';
+    return photoReady(it) ? '' : '照片載入中…';
+  }
   if (it.state === 'unsupported') return '無法播放的檔案不能調色';
   if (isJudging(it) || !it.source) return '判斷完成後才能調色';
   if (!S.gpu.ok) return S.gpu.message || '此環境沒有 WebGPU，無法調色';
@@ -1000,7 +1089,7 @@ function loadGrade () {
   const it = sel();
   if (!it || gradeCurrent(it)) return;
   // 沒有 GPU 或照片：不讀取設定（GPU 就緒後會再讀）
-  if (!S.gpu.ok || it.state === 'photo') { GR.id = null; GR.g = null; GR.grading = false; GR.busy = false; GR.queue = null; return; }
+  if (!S.gpu.ok) { GR.id = null; GR.g = null; GR.grading = false; GR.busy = false; GR.queue = null; return; }
   GR.id = it.id; GR.g = null; GR.canUndo = false; GR.grading = false; GR.err = ''; GR.errKind = ''; GR.msg = ''; GR.tone = '';
   GR.busy = false; GR.queue = null; GR.dragging = {}; GR.dragCp = {};
   send(it.id, 'grade', () => api.gradeGet(it.id, haveKey()));
@@ -1021,6 +1110,7 @@ function renderGradePanel () {
   let text = '', tone = '';
   if (lock) { text = lock; tone = 'warn'; }
   else if (GR.err && GR.errKind === 'grade') { text = GR.err; tone = 'warn'; }
+  else if (it && it.state === 'photo' && (S.photo.info.get(String(it.id)) || {}).warning) { text = S.photo.info.get(String(it.id)).warning; tone = 'warn'; }
   else if (GR.msg) { text = GR.msg; tone = GR.tone; }
   else if (g && g.mediaNote) { text = g.mediaNote; tone = 'warn'; }
   else if (g && !g.confirmed) { text = '尚未確認輸入色彩空間，目前不套用調色。'; tone = 'warn'; }
@@ -1029,8 +1119,12 @@ function renderGradePanel () {
   // 輸入色彩空間
   const confirmed = !!(g && g.confirmed);
   $('#inDot').className = 'dot ' + (confirmed ? '' : 'warn');
-  $('#inStatus').textContent = !g ? '—' : confirmed ? '已確認：' + INPUT_NAME[g.input] : '未確認，目前為暫定設定';
-  $('#inSuggest').textContent = SUGGEST_TEXT;
+  const photo = !!it && it.state === 'photo';
+  $('#inStatus').textContent = !g ? '—' : photo ? '自動：' + INPUT_NAME[g.input] + '（依素材決定，不需確認）' : confirmed ? '已確認：' + INPUT_NAME[g.input] : '未確認，目前為暫定設定';
+  $('#inSuggest').textContent = photo ? '' : SUGGEST_TEXT;
+  $('#inSuggest').hidden = photo;
+  $('#inRadios').hidden = photo;
+  $('#inActs').hidden = photo;
   $$('input[name=inSp]').forEach(r => { r.checked = !!g && r.value === g.input; r.disabled = !ready; });
   const btn = $('#btnConfirm');
   btn.disabled = !ready || confirmed;
@@ -1097,7 +1191,7 @@ function renderGradePanel () {
   $('#aIn').textContent = g ? INPUT_NAME[g.input] + (confirmed ? '（已確認）' : '（未確認，暫定）') : '—';
   $('#aShot').textContent = g ? g.shot + 'K' : '—';
   $('#aK').textContent = g ? g.k + 'K' + (g.k === g.shot ? '（無變化）' : '') : '—';
-  $('#aRange').textContent = c.range === 'pc' ? '全範圍（pc）' : c.range === 'tv' ? '視訊範圍（tv）' : '未標記，暫以視訊範圍（tv）';
+  $('#aRange').textContent = isPhotoItem(it) ? '全範圍（16-bit）' : c.range === 'pc' ? '全範圍（pc）' : c.range === 'tv' ? '視訊範圍（tv）' : '未標記，暫以視訊範圍（tv）';
   $('#aOut').textContent = out;
   // 檢視區的輸入狀態
   const chip = $('#tbInput');
@@ -1313,6 +1407,7 @@ function onGpuLost () {
   S.play.stillBusy = false;
   S.play.seekTo = null;
   S.still.key = '';
+  S.photo.ready = false; S.photo.loading = false; S.photo.token++;
   S.gpu.ok = false;
   S.gpu.api = null;
   S.gpu.frameId = null;

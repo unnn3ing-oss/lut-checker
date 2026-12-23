@@ -7,8 +7,11 @@ const crypto = require('node:crypto')
 const GPU = require('../core/color/gpu/gpu')
 const LUT = require('../core/color/lut')
 
-const INPUTS = ['slog3-cine', 'slog3-s3', 'rec709']
-const INPUT_NAME = { 'slog3-cine': 'S-Log3/S-Gamut3.Cine', 'slog3-s3': 'S-Log3/S-Gamut3', rec709: 'Rec.709' }
+const VIDEO_INPUTS = ['slog3-cine', 'slog3-s3', 'rec709']
+const PHOTO_INPUTS = ['srgb', 'raw'] // 照片的輸入由素材決定（RAW → 相機 RAW，其他 → sRGB），不需要確認
+const INPUTS = [...VIDEO_INPUTS, ...PHOTO_INPUTS]
+const INPUT_NAME = { 'slog3-cine': 'S-Log3/S-Gamut3.Cine', 'slog3-s3': 'S-Log3/S-Gamut3', rec709: 'Rec.709', srgb: 'sRGB', raw: '相機 RAW' }
+const PHOTO_CHANGED_NOTE = '照片檔案已變更（大小或修改時間不同），已套用目前的調色設定'
 const DEFAULT_INPUT = 'slog3-cine' // 建議值：只是預設選項，必須由使用者確認，不會自動套用
 const LUT_SPACES = {
   [LUT.CLASS.SCENE]: ['acescct', 'slog3-sgamut3cine', 'slog3-sgamut3'],
@@ -119,13 +122,13 @@ const CHANGED_NOTE = 'LUT 檔案已變更（大小、修改時間或內容不同
 
 // 把一份設定轉成 GPU 參數。range：素材的色彩範圍（'full' 或 'limited'）。
 // 回傳 { params, luts, lutKey, lutNote, changed, error }。出錯時 error 為中文，renderer 會停用調色控制並顯示原因。
-function frameState(grade, cache, range = 'limited') {
+function frameState(grade, cache, range = 'limited', bits = 10) {
   const g = sanitize(grade)
   let lut = null, lutKey = null, lutNote = '', changed = false
   if (g.lut) {
     if (!g.lut.cls) lutNote = '尚未選擇 LUT 類型，未套用'
     else if (!g.lut.space) lutNote = '請選擇 LUT 的輸入色彩空間，未套用'
-    else if (g.lut.cls === LUT.CLASS.OUTPUT && g.input === 'rec709') lutNote = '輸出型 LUT 不適用於 Rec.709 來源，已停用'
+    else if (g.lut.cls === LUT.CLASS.OUTPUT && (g.input === 'rec709' || g.input === 'srgb')) lutNote = '輸出型 LUT 不適用於顯示參考的來源（Rec.709、sRGB），已停用'
     else {
       let entry = null
       try { entry = cachedLut(g.lut.path, cache) } catch (err) {
@@ -145,7 +148,7 @@ function frameState(grade, cache, range = 'limited') {
   }
   try {
     const packed = GPU.pack(
-      { input: g.input, bits: 10, range, codes: [0, 0, 0] },
+      { input: g.input, bits, range, codes: [0, 0, 0] },
       { exposureStops: g.exp, asShotK: g.shot, targetK: g.k, tint: g.tint, luts: lut ? [lut] : [] },
     )
     // 同一個 LUT（鍵相同）只保留一份打包後的資料
@@ -293,8 +296,21 @@ class GradeBook {
   // 目前設定的檢視。clip：{ range, media }（media 為 null 時不檢查素材檔案）。haveKey 為 renderer 已有的 LUT 鍵，只有鍵不同時才附上 LUT 資料。
   // 規則：第一次檢視時記下素材檔案的大小與修改時間；之後檔案不同，設定改為未確認，且不套用任何調色（需重新確認）。
   // LUT 檔案內容改變時同樣改為未確認，不套用 LUT。
+  // 照片（clip.photo 為 'raw' 或 'srgb'）：輸入由素材決定並自動確認，不需要確認步驟；位元 16、範圍 full。
+  // 照片檔案改變時，因為沒有確認步驟，改為採用新的檔案識別並套用目前設定（並說明）。影片仍依上面的規則。
   view(id, haveKey = null, clip = { range: 'limited', media: null }) {
     let grade = this.grade(id)
+    const photo = clip && (clip.photo === 'raw' || clip.photo === 'srgb') ? clip.photo : null
+    if (photo) {
+      if (grade.input !== photo || !grade.confirmed) {
+        grade = { ...grade, input: photo, confirmed: true }
+        this.commit(id, grade)
+      }
+    } else if (PHOTO_INPUTS.includes(grade.input)) {
+      // 影片不能使用照片的輸入：回到預設且未確認
+      grade = { ...grade, input: DEFAULT_INPUT, confirmed: false }
+      this.commit(id, grade)
+    }
     const media = clip && clip.media ? { size: clip.media.size, mtimeMs: clip.media.mtimeMs } : null
     let mediaNote = ''
     let mismatch = false
@@ -303,17 +319,23 @@ class GradeBook {
         grade = { ...grade, media }
         this.commit(id, grade)
       } else if (grade.media.size !== media.size || grade.media.mtimeMs !== media.mtimeMs) {
-        mismatch = true
-        mediaNote = '素材檔案已變更（大小或修改時間不同），調色設定未套用。請重新確認輸入色彩空間。'
-        if (grade.confirmed) {
-          grade = { ...grade, confirmed: false }
+        if (photo) {
+          grade = { ...grade, media }
           this.commit(id, grade)
+          mediaNote = PHOTO_CHANGED_NOTE
+        } else {
+          mismatch = true
+          mediaNote = '素材檔案已變更（大小或修改時間不同），調色設定未套用。請重新確認輸入色彩空間。'
+          if (grade.confirmed) {
+            grade = { ...grade, confirmed: false }
+            this.commit(id, grade)
+          }
         }
       }
     }
     const state = mismatch
       ? { params: null, luts: null, lutKey: null, lutNote: '', changed: false, error: '' }
-      : frameState(grade, this.cache, clip && clip.range ? clip.range : 'limited')
+      : frameState(grade, this.cache, photo ? 'full' : (clip && clip.range ? clip.range : 'limited'), photo ? 16 : 10)
     if (state.changed && grade.confirmed) {
       grade = { ...grade, confirmed: false }
       this.commit(id, grade)
@@ -334,4 +356,4 @@ class GradeBook {
   }
 }
 
-module.exports = { GradeBook, sanitize, defaultGrade, frameState, zhMessage, loadCube, rangeOf, INPUTS, INPUT_NAME, LUT_SPACES, DEFAULT_INPUT }
+module.exports = { GradeBook, sanitize, defaultGrade, frameState, zhMessage, loadCube, rangeOf, INPUTS, VIDEO_INPUTS, PHOTO_INPUTS, INPUT_NAME, LUT_SPACES, DEFAULT_INPUT }
