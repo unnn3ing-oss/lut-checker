@@ -547,7 +547,7 @@ function newPlay () {
   return {
     playing: false, pending: false, waiting: false, mode: '', run: 0, item: null, srcKey: '',
     width: 0, height: 0, fps: 24, total: 0, hw: false,
-    queue: [], started: false, ended: false, seg: -1, segStart: 0, shown: -1, dropped: 0, raf: 0,
+    queue: [], started: false, ended: false, seg: -1, segStart: 0, shown: -1, dropped: 0, raf: 0, rx: [],
     notice: '', error: '', errorItem: null, scrubbing: false, seekTimer: 0, seekTo: null,
     stillBusy: false, // 單張畫格要求尚未完成（拖曳時等它完成，再送最新位置）
   };
@@ -622,6 +622,7 @@ function stopPlayback (keepPos) {
   P.queue = []; P.run = 0; P.stillBusy = false;
   // 畫面上的最後一張若就是目前位置，才算已顯示；否則清空，讓下次重新請求
   if (it) S.still.key = P.shown >= 0 && P.shown === posOf(it) ? stillKeyOf(it, P.shown) : '';
+  presentSoon(); // 暫停後回到 exact 路徑（畫面上的最後一張重新以高精度繪製）
 }
 
 function finishPlayback () {
@@ -631,6 +632,7 @@ function finishPlayback () {
   const it = find(P.item);
   if (it && P.shown >= 0) { S.pos.set(String(it.id), P.shown); S.still.key = stillKeyOf(it, P.shown); }
   renderAll();
+  presentSoon();
   announce('播放結束');
 }
 
@@ -660,6 +662,18 @@ function tick (now) {
   }
   if (!P.queue.length && P.ended) return finishPlayback();
   if (P.playing) P.raf = requestAnimationFrame(tick);
+}
+
+// 診斷：每秒收到的影格數（滑動視窗 1 秒）
+function noteReceived () {
+  const now = performance.now(), t = S.play.rx;
+  t.push(now);
+  while (t.length && now - t[0] > 1000) t.shift();
+}
+function recvFps () {
+  const now = performance.now(), t = S.play.rx;
+  while (t.length && now - t[0] > 1000) t.shift();
+  return t.length;
 }
 
 function presentStream (f) {
@@ -692,7 +706,7 @@ function onPlayMsg (m) {
       if (m.count === 1) {
         P.mode = 'still'; P.playing = false;
       } else {
-        P.mode = 'stream'; P.playing = true; P.started = false; P.ended = false; P.queue = []; P.seg = -1; P.dropped = 0;
+        P.mode = 'stream'; P.playing = true; P.started = false; P.ended = false; P.queue = []; P.seg = -1; P.dropped = 0; P.rx = [];
         cancelRaf();
         P.raf = requestAnimationFrame(tick);
       }
@@ -701,6 +715,7 @@ function onPlayMsg (m) {
     }
     case 'frame':
       if (m.run !== P.run) { ackFrame(m.run); return; } // 過期的影格：只確認，不顯示
+      noteReceived();
       if (P.mode === 'still') {
         S.gpu.api.upload(m.buf, P.width, P.height);
         S.gpu.frameId = P.item;
@@ -829,7 +844,13 @@ function renderTransport () {
   else status = '已暫停';
   if (here && P.notice) status += ' · ' + P.notice;
   const st = $('#tStat');
-  st.textContent = status + (ok && sameId(P.item, it.id) && P.dropped ? ' · 掉格 ' + P.dropped : '');
+  if (here && ok) {
+    // 播放中的診斷：收到的影格速率、GPU 每張畫面的時間、掉格數／總格數
+    const g = S.gpu.api ? S.gpu.api.stats() : null;
+    const gpuText = g && g.ms != null ? ' · GPU ' + g.ms.toFixed(g.ms < 10 ? 1 : 0) + ' ms' : '';
+    status += ' · ' + recvFps() + '/' + (P.fps || '?') + ' fps' + gpuText + ' · 掉格 ' + P.dropped + '/' + (P.total || total);
+  }
+  st.textContent = status + (ok && sameId(P.item, it.id) && P.dropped && !here ? ' · 掉格 ' + P.dropped : '');
   st.className = 'tstat' + (ok && sameId(P.item, it.id) && P.dropped ? ' warn' : '');
 }
 
@@ -894,10 +915,19 @@ const gradeCurrent = it => !!it && isCur(it.id);
 const frameOwned = it => !!it && S.gpu.frameId != null && sameId(S.gpu.frameId, it.id);
 
 // 畫面上的調色只看目前素材：已確認、參數可用、畫格屬於這個素材，且沒有按住看原始。
+// 模式：未確認或按住看原始為 raw；播放中或拖曳滑桿時為 lut（3D LUT，每張畫面一次查表）；其餘（暫停且穩定）為 exact。
+const dragging = () => !!(GR.dragging.exp || GR.dragging.k || GR.dragging.tint);
 function presentFrame () {
   if (!S.gpu.api) return;
   const it = sel();
-  S.gpu.api.present({ grade: !!(GR.grading && gradeCurrent(it) && frameOwned(it) && !S.raw) });
+  const graded = !!(GR.grading && gradeCurrent(it) && frameOwned(it) && !S.raw);
+  const mode = !graded ? 'raw' : (S.play.playing || dragging()) ? 'lut' : 'exact';
+  S.gpu.api.present({ mode });
+}
+// 調色相關的重繪合併到下一個動畫影格（同一個影格內多次變更只繪製一次，也只烘焙一次）
+function presentSoon () {
+  if (S.presentRaf) return;
+  S.presentRaf = requestAnimationFrame(() => { S.presentRaf = 0; presentFrame(); });
 }
 
 function gradeLockReason () {
@@ -923,20 +953,20 @@ function send (id, kind, fn) {
 function receive (id, kind, seq, view) {
   const gpu = S.gpu.api, gp = view.gpu || {};
   if (seq !== GR.seq || !isCur(id)) {
-    if (gpu && gp.luts) gpu.setGrade({ params: null, luts: gp.luts, lutKey: gp.lutKey });
+    if (gpu && gp.luts) gpu.setGrade({ params: null, luts: gp.luts, lutKey: gp.lutKey, lutDomain: gpu.domainFor(view.grade && view.grade.input) });
     return;
   }
   // GPU 上的 LUT 與主程序不同，又沒有附上資料：要求完整資料後再套用（主程序會附上 LUT，不會無限重試）
   if (gpu && !gp.luts && gp.lutKey !== 'none' && gp.lutKey !== gpu.lutKey()) {
     return send(id, kind, () => api.gradeGet(id, null));
   }
-  if (gpu) gpu.setGrade({ params: gp.params || null, luts: gp.luts || null, lutKey: gp.lutKey });
+  if (gpu) gpu.setGrade({ params: gp.params || null, luts: gp.luts || null, lutKey: gp.lutKey, lutDomain: gpu.domainFor(view.grade && view.grade.input) });
   GR.g = view.grade;
   GR.canUndo = !!view.canUndo;
   GR.err = gp.error || '';
   GR.errKind = GR.err ? 'grade' : '';
   GR.grading = !!gp.params && !gp.error && view.grade.confirmed;
-  presentFrame();
+  presentSoon();
   renderGradePanel();
 }
 
@@ -1104,7 +1134,11 @@ function holdOff () { if (S.raw) { S.raw = false; presentFrame(); renderAll(); }
 
 function bindGrade () {
   // 指標放開（或視窗失去焦點）時結束拖曳，面板改由主程序回覆的數值同步
-  const endDrag = () => { for (const k of ['exp', 'k', 'tint']) { GR.dragging[k] = false; GR.dragCp[k] = false; } };
+  const endDrag = () => {
+    const was = dragging();
+    for (const k of ['exp', 'k', 'tint']) { GR.dragging[k] = false; GR.dragCp[k] = false; }
+    if (was) presentSoon(); // 放開後回到 exact 路徑
+  };
   document.addEventListener('pointerup', endDrag, true);
   document.addEventListener('pointercancel', endDrag, true);
   window.addEventListener('blur', () => { endDrag(); holdOff(); });

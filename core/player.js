@@ -7,10 +7,12 @@ const { spawn, execFile } = require('child_process')
 
 const FFMPEG = process.env.FFMPEG || 'ffmpeg'
 const FFPROBE = process.env.FFPROBE || 'ffprobe'
-const MAX_W = 1920
+const MAX_W = 1920          // 靜態畫格（暫停、逐格）上限
 const MAX_H = 1080
-const IN_FLIGHT = 4
-const PAUSE_READ_AT = 2
+const PLAY_MAX_W = 1280    // 串流播放上限：降低每張 GPU 工作量與傳輸量，暫停後會以靜態畫格回到 1920×1080
+const PLAY_MAX_H = 720
+const IN_FLIGHT = 8        // 未確認的影格上限
+const PAUSE_READ_AT = IN_FLIGHT / 2 // 排隊超過這個張數就暫停讀取 FFmpeg
 const ROTATE_FILTER = { 90: 'transpose=2', 180: 'hflip,vflip', 270: 'transpose=1' } // 逆時針角度（與 engine.frame 相同）
 const PIX_FMT = 'yuv422p10le'
 // 輸出矩陣：與 engine.colourOf 的矩陣對應（scale 的 out_color_matrix 名稱）。
@@ -20,10 +22,10 @@ const even = n => Math.max(2, n - (n % 2))
 const quarter = rotate => Math.abs(Number(rotate) || 0) % 180 === 90
 
 // 顯示尺寸：依旋轉角度對調寬高，縮放到 1920×1080 之內（只縮小不放大），寬高皆為偶數。
-function fitSize(width, height, rotate = 0) {
+function fitSize(width, height, rotate = 0, max = { w: MAX_W, h: MAX_H }) {
   const dw = quarter(rotate) ? height : width
   const dh = quarter(rotate) ? width : height
-  const k = Math.min(1, MAX_W / dw, MAX_H / dh)
+  const k = Math.min(1, max.w / dw, max.h / dh)
   return { width: even(Math.floor(dw * k)), height: even(Math.floor(dh * k)) }
 }
 
@@ -39,8 +41,8 @@ const seekSeconds = (frame, fps) => (frame > 0 ? Math.max(0, (frame - 0.5) / fps
 //   frames：只輸出這麼多張（單張畫格用）；省略則串流到結尾。
 //   colour：{range, space}（engine.colourOf）。輸入端先宣告色彩，輸出端指定相同的矩陣與範圍，
   //   讓 renderer 的著色器用同一組參數解讀，與靜態畫格一致。
-function buildPlayArgs({ path, kind, rotate = 0, width, height, startFrame = 0, fps, hardware = false, platform = process.platform, frames = null, colour = null }) {
-  const out = fitSize(width, height, rotate)
+function buildPlayArgs({ path, kind, rotate = 0, width, height, startFrame = 0, fps, hardware = false, platform = process.platform, frames = null, colour = null, maxW = MAX_W, maxH = MAX_H }) {
+  const out = fitSize(width, height, rotate, { w: maxW, h: maxH })
   const proxy = kind === 'proxy'
   const range = colour && colour.range === 'pc' ? 'pc' : 'tv'
   const matrix = colour && colour.space ? colour.space : null
@@ -125,7 +127,7 @@ function createPlayer({ engine, send, ffmpeg = FFMPEG, ffprobe = FFPROBE, platfo
   function spawnChild(r, hardware) {
     const startFrame = r.seg === 0 ? r.from + r.n : 0
     const args = buildPlayArgs({
-      path: r.src.path, kind: r.src.kind, rotate: r.src.rotate, width: r.src.width, height: r.src.height,
+      path: r.src.path, kind: r.src.kind, rotate: r.src.rotate, width: r.src.width, height: r.src.height, maxW: r.limit.w, maxH: r.limit.h,
       startFrame, fps: r.src.fps, hardware, platform, frames: r.count, colour: r.src.colour,
     })
     const child = spawnFn(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -210,9 +212,11 @@ function createPlayer({ engine, send, ffmpeg = FFMPEG, ffprobe = FFPROBE, platfo
     const total = totals.get(key)
     if (token !== seq) return { status: 'superseded' }
     const from = Math.min(Math.max(0, Math.floor(Number(frame) || 0)), Math.max(0, total - 1))
-    const out = fitSize(src.width, src.height, src.rotate)
+    const holding = count == null // 串流播放
+    const limit = holding ? { w: PLAY_MAX_W, h: PLAY_MAX_H } : { w: MAX_W, h: MAX_H }
+    const out = fitSize(src.width, src.height, src.rotate, limit)
     const r = {
-      id: ++counter, src: { ...src, outW: out.width, outH: out.height }, total, from, seg: 0, n: 0,
+      id: ++counter, src: { ...src, outW: out.width, outH: out.height }, total, from, seg: 0, n: 0, limit,
       loop: !!loop && count == null, count: count || null, queue: [], inflight: 0, stopped: false,
       holding: count == null, hardware: !!src.hardware, hwNow: false, retried: false, child: null, eof: false, stderr: '',
     }
@@ -247,4 +251,4 @@ function createPlayer({ engine, send, ffmpeg = FFMPEG, ffprobe = FFPROBE, platfo
   }
 }
 
-module.exports = { createPlayer, buildPlayArgs, fitSize, frameBytes, seekSeconds, framer, IN_FLIGHT, PIX_FMT }
+module.exports = { createPlayer, buildPlayArgs, fitSize, frameBytes, seekSeconds, framer, IN_FLIGHT, PAUSE_READ_AT, PLAY_MAX_W, PLAY_MAX_H, MAX_W, MAX_H, PIX_FMT }

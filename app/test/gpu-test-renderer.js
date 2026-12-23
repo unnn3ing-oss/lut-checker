@@ -97,6 +97,30 @@ function maxDiff(a, b, n, sa, sb = 3) {
   }
   return { max: m, mean: +(sum / (n * 3)).toFixed(4), overOne: over }
 }
+// 任意 RGB（0–1）→ yuv422p10le（與 makeYuv 相同的量化，色度取水平兩點平均）
+function yuvFromRgb(rgb, W, H, range) {
+  const k = { kr: 0.2126, kb: 0.0722 }, kg = 1 - k.kr - k.kb
+  const Y = new Uint16Array(W * H), Cb = new Uint16Array((W / 2) * H), Cr = new Uint16Array((W / 2) * H)
+  const yq = v => Math.min(range === 'pc' ? 1023 : 940, Math.max(range === 'pc' ? 0 : 64, Math.round(range === 'pc' ? v * 1023 : 64 + v * 876)))
+  const cq = v => Math.min(range === 'pc' ? 1023 : 960, Math.max(range === 'pc' ? 0 : 64, Math.round(range === 'pc' ? 512 + v * 1023 : 512 + v * 896)))
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const o = (y * W + x) * 3
+    const R = rgb[o], G = rgb[o + 1], B = rgb[o + 2]
+    Y[y * W + x] = yq(k.kr * R + kg * G + k.kb * B)
+    if (x % 2 === 0) {
+      const o2 = o + 3 * (x + 1 < W ? 1 : 0)
+      const Rm = (R + rgb[o2]) / 2, Gm = (G + rgb[o2 + 1]) / 2, Bm = (B + rgb[o2 + 2]) / 2
+      const Ym = k.kr * Rm + kg * Gm + k.kb * Bm
+      const c = y * (W / 2) + x / 2
+      Cb[c] = cq((Bm - Ym) / (2 * (1 - k.kb)))
+      Cr[c] = cq((Rm - Ym) / (2 * (1 - k.kr)))
+    }
+  }
+  const all = new Uint16Array(Y.length + Cb.length + Cr.length)
+  all.set(Y, 0); all.set(Cb, Y.length); all.set(Cr, Y.length + Cb.length)
+  return { W, H, range, space: 'bt709', Y, Cb, Cr, bytes: new Uint8Array(all.buffer) }
+}
+
 const grade = (input, o = {}) => ({ input, confirmed: o.confirmed !== false, exp: o.exp || 0, shot: o.shot || 5500, k: o.k === undefined ? (o.shot || 5500) : o.k, tint: o.tint || 0, lut: o.lut || null })
 
 async function main() {
@@ -285,6 +309,125 @@ async function main() {
     rec('按住看原始（不套用調色）對直通', maxDiff(bypass, pass, 64 * 36, 4, 4), { tolerance: 0, exact: true })
   }
 
+  // 8. LUT 路徑（播放與拖曳使用）對精確路徑（暫停時使用）的誤差。兩者都經過 app 的實際繪製與 8-bit 輸出，
+  //    來源是 10-bit YCbCr 4:2:2（限制範圍，與 yuvFromRgb 相同的量化與色度下採樣）。
+  //    閘門（相機式內容）：8-bit 誤差 P99 ≤ 1、最大 ≤ 5。隨機與光譜式內容只記錄，不列入閘門。
+  {
+    const W = 128, H = 64
+    const TF = require(path.join(CORE, 'transfer.js'))
+    // 相機式場景（線性）：區塊式自然色 ＋ 雜訊；+4EV 高光；Rec.709 邊界飽和；中性灰
+    const sceneLin = (kind, seed) => {
+      const rr = rng(seed)
+      const lin = new Float64Array(W * H * 3)
+      for (let by = 0; by < H; by += 8) for (let bx = 0; bx < W; bx += 8) {
+        let base
+        if (kind === 'edge') {
+          const hi = Math.floor(rr() * 3), lo = (hi + 1 + Math.floor(rr() * 2)) % 3
+          base = [0, 0, 0]; base[hi] = 1; base[lo] = rr() < 0.5 ? 0 : 1; base[3 - hi - lo] = rr()
+        } else if (kind === 'neutral') {
+          const g = 0.01 + 1.5 * rr(); base = [g, g, g]
+        } else {
+          base = [0.02 + 0.55 * rr(), 0.02 + 0.55 * rr(), 0.02 + 0.55 * rr()]
+        }
+        const gain = kind === 'highlight' && bx >= W / 2 && by < H / 2 ? 16 : 1 // +4EV
+        for (let y = by; y < by + 8; y++) for (let x = bx; x < bx + 8; x++) for (let c = 0; c < 3; c++) {
+          const v = base[c] * gain * (1 + (kind === 'neutral' ? 0.005 : 0.03) * (rr() + rr() + rr() - 1.5) * 2)
+          lin[(y * W + x) * 3 + c] = Math.max(0, v)
+        }
+      }
+      return lin
+    }
+    // 輸入編碼：S-Log3（TF.slog3Encode）或 Rec.709（bt1886 編碼，以 0–1 的線性為基準）
+    const encodeFor = (lin, input) => {
+      const out = new Float64Array(lin.length)
+      for (let i = 0; i < lin.length; i++) out[i] = input === 'rec709' ? Math.min(1, TF.bt1886Encode(Math.min(1, lin[i]))) : TF.slog3Encode(lin[i])
+      return out
+    }
+    const coverage = (src, dom) => {
+      let o = 0
+      for (let i = 0; i < W * H; i++) for (let c = 0; c < 3; c++) if (src[i * 3 + c] < dom[0] || src[i * 3 + c] > dom[1]) { o++; break }
+      return 100 * o / (W * H)
+    }
+    // 讀回兩條路徑，比較 8-bit 碼值
+    const compare = async (rgb, g, label, gate) => {
+      const f = yuvFromRgb(rgb, W, H, 'tv')
+      gpu.setColour({ range: 'tv', space: 'bt709', height: H })
+      gpu.upload(f.bytes, W, H)
+      const st = gradeState(g, 'limited')
+      const dom = CglGpu.domainFor(g.input)
+      gpu.setGrade({ params: st.params, luts: st.luts, lutKey: st.lutKey || 'none', lutDomain: dom })
+      const exact = await gpu.readback({ mode: 'exact' })
+      const lutImg = await gpu.readback({ mode: 'lut' })
+      const src = srcRgb(f, 'bt709')
+      const diffs = []
+      let mx = 0, at = { x: 0, y: 0, c: 0 }
+      for (let i = 0; i < W * H; i++) for (let c = 0; c < 3; c++) {
+        const d = Math.abs(exact[i * 4 + c] - lutImg[i * 4 + c])
+        diffs.push(d)
+        if (d > mx) { mx = d; at = { x: i % W, y: Math.floor(i / W), c } }
+      }
+      diffs.sort((x, y) => x - y)
+      const mean = diffs.reduce((x, y) => x + y, 0) / diffs.length
+      const p99 = diffs[Math.floor(diffs.length * 0.99)]
+      const cov = coverage(src, dom)
+      const note = `平均 ${mean.toFixed(3)}、P99 ${p99}、最大 ${mx}（位置 (${at.x},${at.y}) 通道 ${at.c}）；域外像素 ${cov.toFixed(2)}%（域 ${dom[0]}–${dom[1]}）`
+      if (gate) {
+        rec(`LUT 相機式內容 P99：${label}`, { max: p99, mean: +mean.toFixed(4), note }, { tolerance: 1 })
+        rec(`LUT 相機式內容 最大值：${label}`, { max: mx, note }, { tolerance: 5 })
+      } else {
+        rec(`LUT 僅記錄：${label}`, { max: mx, mean: +mean.toFixed(4), p99, note }, { report: true })
+      }
+    }
+    // 閘門：相機式內容 × 設定
+    const camera = [
+      ['S-Log3 預設（自然色＋雜訊）', 'natural', 'slog3-cine', {}],
+      ['S-Log3 +2EV', 'natural', 'slog3-cine', { exp: 2 }],
+      ['S-Log3 WB 3200K（暖）', 'natural', 'slog3-cine', { shot: 5500, k: 3200 }],
+      ['S-Log3 WB 8000K（冷）', 'natural', 'slog3-cine', { shot: 5500, k: 8000 }],
+      ['S-Log3 +4EV 高光', 'highlight', 'slog3-cine', {}],
+      ['S-Log3 Rec.709 邊界飽和', 'edge', 'slog3-cine', {}],
+      ['S-Log3 中性灰階', 'neutral', 'slog3-cine', {}],
+      ['Rec.709 預設（自然色＋雜訊）', 'natural', 'rec709', {}],
+      ['Rec.709 邊界飽和', 'edge', 'rec709', {}],
+    ]
+    for (const [label, kind, input, o] of camera) {
+      const g = grade(input, o)
+      await compare(encodeFor(sceneLin(kind, 301), input), g, label, true)
+    }
+    // 只記錄：隨機 R'G'B'（全域）與光譜式（色相掃過全部飽和色）
+    {
+      const rr = rng(777)
+      const rnd = new Float64Array(W * H * 3)
+      for (let i = 0; i < rnd.length; i++) rnd[i] = rr()
+      await compare(rnd, grade('slog3-cine'), 'S-Log3 隨機 R′G′B′（全域）', false)
+      const spec = new Float64Array(W * H * 3)
+      for (let x = 0; x < W; x++) for (let y = 0; y < H; y++) {
+        const h = 6 * x / W, c = 1, X = c * (1 - Math.abs((h % 2) - 1))
+        const rgbh = [[c, X, 0], [X, c, 0], [0, c, X], [0, X, c], [X, 0, c], [c, 0, X]][Math.floor(h) % 6]
+        for (let k = 0; k < 3; k++) spec[(y * W + x) * 3 + k] = Math.min(1, Math.max(0, TF.slog3Encode(rgbh[k] * (0.05 + 0.9 * y / H))))
+      }
+      await compare(spec, grade('slog3-cine'), '光譜式（色相掃描，S-Log3 編碼）', false)
+    }
+  }
+
+  // 9. 烘焙次數：參數不變時播放的每張畫面不重新烘焙；參數改變時只烘焙一次
+  {
+    const f = makeYuv(64, 36, 'tv', 91)
+    gpu.setColour({ range: 'tv', space: 'bt709', height: 36 })
+    gpu.upload(f.bytes, 64, 36)
+    const A = gradeState(grade('slog3-cine', { exp: 0.5, shot: 5500, k: 4200, tint: 10 }), 'limited')
+    const B = gradeState(grade('slog3-cine', { exp: -0.5, shot: 5500, k: 6000, tint: -5 }), 'limited')
+    gpu.setGrade({ params: A.params, luts: A.luts, lutKey: A.lutKey || 'none' })
+    const b0 = gpu.stats().bakes
+    for (let i = 0; i < 30; i++) gpu.present({ mode: 'lut' })
+    const afterPlay = gpu.stats().bakes
+    gpu.setGrade({ params: B.params, luts: B.luts, lutKey: B.lutKey || 'none' })
+    for (let i = 0; i < 30; i++) gpu.present({ mode: 'lut' })
+    const afterChange = gpu.stats().bakes
+    cases.push({ name: '烘焙次數：30 張畫面（參數不變）', ms: afterPlay - b0, unit: '次', exactCount: 1, expect: 1, timing: false, max: (afterPlay - b0) === 1 ? 0 : 1, tolerance: 0 })
+    cases.push({ name: '烘焙次數：參數改變後再 30 張畫面', ms: afterChange - afterPlay, unit: '次', max: (afterChange - afterPlay) === 1 ? 0 : 1, tolerance: 0 })
+  }
+
   // 7. 效能：1920×1080（GPU 內的調色與顯示；軟體模擬的數字不代表實機）
   {
     const f = makeYuv(1920, 1080, 'pc', 61)
@@ -294,9 +437,11 @@ async function main() {
     const noGrade = await gpu.measure(20, { grade: false })
     cases.push({ name: '1920×1080 每張畫面（調色＋顯示，牆鐘時間，含同步）', ms: +withGrade.toFixed(2), unit: 'ms', note: '軟體模擬（swiftshader），不代表實機', timing: true })
     cases.push({ name: '1920×1080 每張畫面（僅顯示）', ms: +noGrade.toFixed(2), unit: 'ms', note: '軟體模擬（swiftshader），不代表實機', timing: true })
+    const lutMs = await gpu.measure(20, { mode: 'lut' })
+    cases.push({ name: '1920×1080 每張畫面（3D LUT 播放路徑）', ms: +lutMs.toFixed(2), unit: 'ms', note: `軟體模擬（swiftshader），只看相對值：約為精確路徑的 ${(100 * lutMs / withGrade).toFixed(0)}%`, timing: true })
   }
 
-  const pass = cases.every(c => c.timing || (c.exact ? c.max === 0 : c.max <= c.tolerance))
+  const pass = cases.every(c => c.timing || c.report || (c.exact ? c.max === 0 : c.max <= c.tolerance))
   ipcRenderer.send('gpu-test-done', { pass, cases, note: '精確比對：max 為 0；8-bit 誤差以碼值計（1/255）；浮點誤差為絕對值。' })
 }
 

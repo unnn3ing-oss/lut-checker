@@ -9,7 +9,7 @@ const { PassThrough } = require('stream')
 const { spawnSync, execFileSync } = require('child_process')
 const { createEngine } = require('./engine')
 const route = require('./route/route')
-const { createPlayer, buildPlayArgs, fitSize, frameBytes, seekSeconds, framer, IN_FLIGHT } = require('./player')
+const { createPlayer, buildPlayArgs, fitSize, frameBytes, seekSeconds, framer, IN_FLIGHT, PAUSE_READ_AT, PLAY_MAX_W, PLAY_MAX_H } = require('./player')
 const Yuv = require('../app/yuv.js')
 
 const FFMPEG = process.env.FFMPEG || 'ffmpeg', FFPROBE = process.env.FFPROBE || 'ffprobe'
@@ -63,6 +63,27 @@ test('fitSize：縮小到 1920×1080 之內，不放大，寬高皆為偶數', (
   assert.deepEqual(fitSize(640, 360, 0), { width: 640, height: 360 })
   assert.deepEqual(fitSize(1001, 555, 0), { width: 1000, height: 554 })
   assert.deepEqual(fitSize(3000, 2000, 0), { width: 1620, height: 1080 })
+})
+
+test('串流播放上限 1280×720；靜態畫格仍為 1920×1080', () => {
+  assert.deepEqual([PLAY_MAX_W, PLAY_MAX_H], [1280, 720])
+  assert.deepEqual(fitSize(3840, 2160, 0, { w: PLAY_MAX_W, h: PLAY_MAX_H }), { width: 1280, height: 720 })
+  assert.deepEqual(fitSize(640, 360, 0, { w: PLAY_MAX_W, h: PLAY_MAX_H }), { width: 640, height: 360 }, '不放大')
+  assert.deepEqual(fitSize(3840, 2160, 0), { width: 1920, height: 1080 }, '預設仍是靜態上限')
+  assert.deepEqual(fitSize(2160, 3840, 90, { w: PLAY_MAX_W, h: PLAY_MAX_H }), { width: 1280, height: 720 }, '旋轉後以顯示方向（3840×2160）縮放')
+})
+
+test('背壓參數：未確認上限 8 張，暫停讀取門檻為一半', () => {
+  assert.equal(IN_FLIGHT, 8)
+  assert.equal(PAUSE_READ_AT, 4)
+})
+
+test('buildPlayArgs：可指定上限，串流用 1280×720 的 scale，輸出端仍是同一組矩陣與範圍', () => {
+  const a = buildPlayArgs({ path: '/x/a.mov', kind: 'original', width: 1920, height: 1080, fps: 24, maxW: PLAY_MAX_W, maxH: PLAY_MAX_H, colour: { range: 'pc', space: 'bt709' } })
+  const vf = a[a.indexOf('-vf') + 1]
+  assert.match(vf, /scale=1280:720:flags=bicubic:out_color_matrix=bt709:out_range=pc/)
+  const b = buildPlayArgs({ path: '/x/a.mov', kind: 'original', width: 1920, height: 1080, fps: 24 })
+  assert.match(b[b.indexOf('-vf') + 1], /scale=1920:1080/)
 })
 
 test('fitSize：旋轉 90 或 270 時對調寬高後再縮放', () => {
