@@ -151,6 +151,19 @@
               <button type="button" class="btn btn--out" id="btnLoad">載入 .cube</button>
               <button type="button" class="btn btn--out" id="btnLrLut">從 Lightroom preset 建立 LUT</button>
             </div>
+            <div class="acts mt0">
+              <label for="xmpStrength">Lightroom preset 強度</label>
+              <input type="range" id="xmpStrength" min="0" max="100" step="1" value="100">
+              <output id="xmpStrengthV" for="xmpStrength">100</output>
+              <button type="button" class="btn btn--out" id="btnXmp">載入 Lightroom preset（.xmp）</button>
+            </div>
+            <p class="hint">也可以把 .xmp 拖到視窗上（需先選擇素材）。這是以 sRGB 顯示值近似的結果，不是 Adobe 的逐像素重現；產生的 .cube 存在 App 的資料夾，不會寫到 preset 旁邊。</p>
+            <p class="hint danger" id="xmpMsg" role="alert" hidden></p>
+            <div id="xmpReport" hidden>
+              <p class="hint">已套用（近似）：<span id="xmpApplied"></span></p>
+              <p class="hint">未支援，已略過：</p>
+              <ul class="lr-list" id="xmpIgnored"></ul>
+            </div>
             <p class="hint danger" id="lutErr" role="alert" hidden></p>
             <div id="lutBox" hidden>
               <dl class="kv mt10">

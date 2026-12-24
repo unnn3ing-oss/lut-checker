@@ -39,7 +39,7 @@ const PARAM = {
 const rangeOf = colourRange => (colourRange === 'pc' || colourRange === 'jpeg' ? 'full' : 'limited')
 
 function defaultGrade() {
-  return { input: DEFAULT_INPUT, confirmed: false, exp: 0, shot: 5500, k: 5500, tint: 0, lut: null, media: null }
+  return { input: DEFAULT_INPUT, confirmed: false, exp: 0, shot: 5500, k: 5500, tint: 0, lut: null, media: null, preset: null }
 }
 
 // 讀入或寫入時都要通過這裡：不合法的值一律回到預設。
@@ -74,7 +74,17 @@ function sanitize(g) {
       space,
     }
   }
+  out.preset = sanitizePreset(g.preset)
   return out
+}
+
+// Lightroom preset 的來源（由 .xmp 轉成 LUT 時記下；強度改變時用來重新產生）。src 必須是 userData/presets 底下的檔案，由主程序檢查。
+function sanitizePreset (p) {
+  if (!p || typeof p !== 'object') return null
+  if (typeof p.src !== 'string' || p.src.length === 0 || p.src.length >= 4096) return null
+  const strength = Number(p.strength)
+  if (!Number.isInteger(strength) || strength < 0 || strength > 100) return null
+  return { src: p.src, name: String(p.name || '').slice(0, 255), strength }
 }
 
 // validate() 的英文訊息改成中文（核心的測試仍使用原訊息）。
@@ -310,12 +320,19 @@ class GradeBook {
     return { skipped }
   }
 
-  // 目前所有素材（含復原紀錄）參照的 LUT 檔案路徑（絕對路徑）。覆寫 .cube 前用來檢查。
+  // 設定 Lightroom preset 來源（不寫入復原紀錄，與 LUT 載入同一筆歷史紀錄）。
+  setPreset (id, preset) {
+    this.commit(id, { ...this.grade(id), preset: sanitizePreset(preset) })
+  }
+
+  // 目前所有素材（含復原紀錄）參照的 LUT 與 preset 來源檔案路徑（絕對路徑）。覆寫 .cube 與清除暫存檔前用來檢查。
   lutPaths() {
     const out = new Set()
     const add = g => { if (g && g.lut && typeof g.lut.path === 'string') out.add(path.resolve(g.lut.path)) }
-    for (const id of Object.keys(this.clips)) add(this.clips[id])
-    for (const list of this.hist.values()) for (const e of list) { try { add(JSON.parse(e.json)) } catch (_) { /* 略過 */ } }
+    for (const id of Object.keys(this.clips)) { add(this.clips[id]); const pr = this.clips[id] && this.clips[id].preset; if (pr && pr.src) out.add(path.resolve(pr.src)) }
+    for (const list of this.hist.values()) for (const e of list) {
+      try { const g = JSON.parse(e.json); add(g); if (g && g.preset && g.preset.src) out.add(path.resolve(g.preset.src)) } catch (_) { /* 略過 */ }
+    }
     return out
   }
 

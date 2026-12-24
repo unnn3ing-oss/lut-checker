@@ -1248,6 +1248,63 @@ async function lrLoadChart () {
     announce('已建立 LUT：' + res.lrName);
   } catch (err) { setDlgMsg('#lrLoadMsg', errText(err), 'danger'); }
 }
+// Lightroom preset（.xmp）：以近似方式轉成顯示域 LUT；結果列出已套用與未支援的項目。報告只顯示在產生它的素材上，且目前 LUT 仍是它產生的那一個。
+function renderXmpReport (g) {
+  const rep = GR.xmpRep;
+  const show = !!(rep && GR.id != null && sameId(rep.id, GR.id) && g && g.lut && g.lut.name === rep.lutName);
+  $('#xmpReport').hidden = !show;
+  if (!show) return;
+  $('#xmpApplied').textContent = rep.applied.length ? rep.applied.join('、') : '沒有可套用的設定（preset 為空，或強度為 0）';
+  const ul = $('#xmpIgnored');
+  ul.replaceChildren();
+  if (!rep.ignored.length) {
+    const li = document.createElement('li'); li.textContent = '沒有'; ul.appendChild(li);
+  }
+  for (const it of rep.ignored) {
+    const li = document.createElement('li'); li.textContent = it.name + '：' + it.reason; ul.appendChild(li);
+  }
+}
+function showXmpResult (id, res) {
+  const seq = ++GR.seq;
+  receive(id, 'lut', seq, res);
+  const rep = res.xmpReport;
+  if (rep) {
+    GR.xmpRep = { ...rep, id };
+    renderXmpReport(GR.g);
+    const m = '已套用 ' + rep.name + '（強度 ' + rep.strength + '%），為顯示域 LUT（近似）。';
+    gradeMsg(m); announce(m);
+  }
+}
+async function openXmp () {
+  const it = sel();
+  if (!it || !GR.g) return;
+  setDlgMsg('#xmpMsg', '', '');
+  try {
+    const res = await api.presetXmp(it.id, Number($('#xmpStrength').value), haveKey());
+    if (res.cancelled) return;
+    showXmpResult(it.id, res);
+  } catch (err) { setDlgMsg('#xmpMsg', errText(err), 'danger'); }
+}
+async function loadXmpDropped (file) {
+  const it = sel();
+  if (!it || !GR.g) { announce('請先選擇素材，再拖入 .xmp preset'); return; }
+  setDlgMsg('#xmpMsg', '', '');
+  try {
+    const res = await api.presetXmpFile(it.id, file, Number($('#xmpStrength').value), haveKey());
+    showXmpResult(it.id, res);
+  } catch (err) { setDlgMsg('#xmpMsg', errText(err), 'danger'); }
+}
+// 強度滑桿放開時才重新產生（一次歷史紀錄）；拖曳中只更新數字
+async function changeXmpStrength () {
+  const it = sel();
+  if (!it || !GR.g || !GR.g.preset) return;
+  setDlgMsg('#xmpMsg', '', '');
+  try {
+    const res = await api.presetStrength(it.id, Number($('#xmpStrength').value), haveKey());
+    if (res.xmpReport) showXmpResult(it.id, res);
+    else renderGradePanel();
+  } catch (err) { setDlgMsg('#xmpMsg', errText(err), 'danger'); }
+}
 function exportShowErr (text) {
   $('#expErr').textContent = text;
   $('#expErr').hidden = false;
@@ -1386,6 +1443,10 @@ function renderGradePanel () {
   const l = g && g.lut;
   $('#btnLoad').disabled = !ready;
   $('#btnLrLut').disabled = !ready || !g;
+  $('#btnXmp').disabled = !ready || !g;
+  $('#xmpStrength').disabled = !ready || !g || !g.preset;
+  if (g && g.preset && document.activeElement !== $('#xmpStrength')) { $('#xmpStrength').value = g.preset.strength; $('#xmpStrengthV').textContent = g.preset.strength; }
+  renderXmpReport(g);
   // 套用到其他素材：有勾選其他素材時才顯示
   const targets = batchTargets();
   $('#batchSec').hidden = !targets.length || !g;
@@ -1497,6 +1558,9 @@ function bindGrade () {
   $('#btnBatch').addEventListener('click', runBatch);
   for (const id of ['#bxExp', '#bxK', '#bxLut']) $(id).addEventListener('change', renderGradePanel);
   $('#btnLrLut').addEventListener('click', openLr);
+  $('#btnXmp').addEventListener('click', openXmp);
+  $('#xmpStrength').addEventListener('input', e => { $('#xmpStrengthV').textContent = e.target.value; });
+  $('#xmpStrength').addEventListener('change', changeXmpStrength);
   $('#lrSave').addEventListener('click', lrSaveChart);
   $('#lrLoad').addEventListener('click', lrLoadChart);
   $('#lrClose').addEventListener('click', closeLr);
@@ -1610,7 +1674,13 @@ document.addEventListener('drop', e => {
   e.preventDefault();
   document.body.classList.remove('dragging');
   const paths = api.takeDroppedPaths();
-  if (paths.length) addPaths(paths);
+  const xmps = paths.filter(p => /\.xmp$/i.test(p));
+  const media = paths.filter(p => !/\.xmp$/i.test(p));
+  if (media.length) addPaths(media);
+  if (xmps.length) {
+    if (S.tab !== 'grade') { S.tab = 'grade'; renderAll(); }
+    loadXmpDropped(xmps[0]);
+  }
 });
 document.addEventListener('keydown', e => {
   const scrim = $('#scrim');

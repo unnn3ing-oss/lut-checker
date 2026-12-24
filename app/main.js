@@ -9,6 +9,7 @@ const { isRawName, targetSize } = require('../core/photo')
 const { Exporter } = require('../core/export')
 const EXPORT_POLICY = require('../core/exportpolicy')
 const HALD = require('../core/hald')
+const XMP = require('../core/xmp')
 const crypto = require('crypto')
 
 app.setName('ColorGradeLab')
@@ -443,6 +444,112 @@ async function lutFromChart (id, haveKey) {
   return { ...gradeView(cid, haveKey), lrName: path.basename(out) }
 }
 
+// Lightroom preset（.xmp）→ 顯示域 LUT。來源文字存在 userData/presets/src-<hash>.xmp（每個素材記下來源，強度改變時重新產生）；
+// 產生的 .cube 也在 userData/presets；絕不寫到原始檔旁邊。不再被任何素材或復原紀錄參照的檔案會被清除。
+const XMP_MAX_BYTES = XMP.MAX_BYTES
+function presetsDir () { return path.join(app.getPath('userData'), 'presets') }
+function presetFileName (base, strength, hash) {
+  const safe = base.replace(/[^A-Za-z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 40) || 'preset'
+  return safe + '-s' + strength + '-' + hash + '.cube'
+}
+function xmpStrength (v) {
+  const s = v === undefined ? 100 : Number(v)
+  if (!Number.isInteger(s) || s < 0 || s > 100) throw new Error('強度必須是 0 到 100 的整數')
+  return s
+}
+function writeAtomic (file, text) {
+  const tmp = file + '.' + crypto.randomBytes(4).toString('hex') + '.part'
+  try {
+    fs.writeFileSync(tmp, text, 'utf8')
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    try { fs.unlinkSync(tmp) } catch (_) { /* 暫存檔不存在 */ }
+    throw new Error('無法寫入檔案（' + (err && err.code ? err.code : '未知錯誤') + '），請再試一次')
+  }
+}
+// 只刪除 presets 資料夾裡、沒有被任何素材或復原紀錄參照的 .cube 與 src-*.xmp
+function cleanupPresets (book) {
+  const dir = presetsDir()
+  const refs = book.lutPaths()
+  let names = []
+  try { names = fs.readdirSync(dir) } catch (_) { return }
+  for (const name of names) {
+    const isCube = name.endsWith('.cube')
+    const isSrc = name.startsWith('src-') && name.endsWith('.xmp')
+    if (!isCube && !isSrc) continue
+    const full = path.resolve(dir, name)
+    if (refs.has(full)) continue
+    try { fs.unlinkSync(full) } catch (_) { /* 已不存在 */ }
+  }
+}
+// 產生 .cube 並套用為顯示域 LUT；loadLut 記下一筆歷史（一次復原即可還原），再記下 preset 來源。
+function applyPresetToClip (cid, text, name, strength, src) {
+  const book = requireGrades()
+  let r
+  try { r = XMP.presetToCube(text, { strength }) } catch (err) { throw new Error(err.message) }
+  const hash = crypto.createHash('sha256').update(text).update('|' + strength + '|' + XMP.CONVERTER_VERSION).digest('hex').slice(0, 12)
+  const dir = presetsDir()
+  fs.mkdirSync(dir, { recursive: true })
+  const out = path.join(dir, presetFileName(path.basename(name, path.extname(name)), strength, hash))
+  writeAtomic(out, r.cube)
+  book.loadLut(cid, out)
+  book.set(cid, { lutCls: 'display', lutSpace: 'display' })
+  book.setPreset(cid, { src, name: path.basename(name), strength })
+  cleanupPresets(book)
+  return { name: path.basename(name), strength, applied: r.applied, ignored: r.ignored, lutName: path.basename(out), lutPath: out }
+}
+function readPresetText (file) {
+  let st
+  try { st = fs.statSync(file) } catch (_) { throw new Error('找不到這個 preset 檔案，可能已被移動或刪除') }
+  if (!st.isFile()) throw new Error('不是一般檔案')
+  if (st.size > XMP_MAX_BYTES) throw new Error('preset 檔案超過 1 MiB')
+  return fs.readFileSync(file, 'utf8')
+}
+async function applyXmpFile (id, file, strength, haveKey) {
+  const cid = checkId(id)
+  const book = requireGrades()
+  clipInfo(cid)
+  const s = xmpStrength(strength)
+  if (!/\.xmp$/i.test(file)) throw new Error('請選擇 .xmp 格式的 Lightroom preset')
+  const text = readPresetText(file)
+  // 來源文字另存一份（同內容只存一次），之後改強度時不需要原始檔
+  const dir = presetsDir()
+  fs.mkdirSync(dir, { recursive: true })
+  const srcHash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 16)
+  const src = path.join(dir, 'src-' + srcHash + '.xmp')
+  if (!fs.existsSync(src)) writeAtomic(src, text)
+  const rep = applyPresetToClip(cid, text, file, s, src)
+  return { ...gradeView(cid, haveKey), xmpReport: { ...rep, id: String(cid) } }
+}
+async function openXmpPreset (id, strength, haveKey) {
+  const cid = checkId(id)
+  clipInfo(cid)
+  let file = process.env.CGL_TEST_XMP_OPEN
+  if (!(TEST_HOOKS && file)) {
+    const r = await dialog.showOpenDialog(win, { title: '載入 Lightroom preset（.xmp）', properties: ['openFile'], filters: [{ name: 'Lightroom preset', extensions: ['xmp'] }] })
+    if (r.canceled || !r.filePaths.length) return { cancelled: true }
+    file = r.filePaths[0]
+  }
+  return applyXmpFile(cid, file, strength, haveKey)
+}
+// 改變強度：用來源文字重新產生（一次歷史紀錄）。強度相同時不做任何變更。
+function presetStrength (id, strength, haveKey) {
+  const cid = checkId(id)
+  const book = requireGrades()
+  clipInfo(cid)
+  const s = xmpStrength(strength)
+  const g = book.grade(cid)
+  if (!g.preset) throw new Error('這個素材沒有 Lightroom preset，請先載入 .xmp')
+  if (g.preset.strength === s) return { ...gradeView(cid, haveKey), xmpReport: null }
+  const dir = path.resolve(presetsDir()) + path.sep
+  const src = path.resolve(g.preset.src)
+  if (!src.startsWith(dir)) throw new Error('preset 來源位置不正確，請重新載入 .xmp')
+  let text
+  try { text = fs.readFileSync(src, 'utf8') } catch (_) { throw new Error('找不到 preset 的來源檔，請重新載入 .xmp') }
+  const rep = applyPresetToClip(cid, text, g.preset.name || 'preset.xmp', s, src)
+  return { ...gradeView(cid, haveKey), xmpReport: { ...rep, id: String(cid) } }
+}
+
 // 批次套用：來源素材的調色 → 選取的其他素材（只複製勾選的項目；不複製輸入色彩空間或拍攝色溫）
 // 照片的實際輸入（與 clipInfo 相同規則）：RAW → raw，其他 → srgb
 function photoInputOf (file) { return isRawName(file) ? 'raw' : 'srgb' }
@@ -513,6 +620,9 @@ function registerIpc () {
   handle('lut:open', id => openLut(checkId(id), null))
   handle('lut:chart', () => saveChart())
   handle('lut:fromChart', (id, haveKey) => lutFromChart(id, checkKey(haveKey)))
+  handle('preset:xmp', (id, strength, haveKey) => openXmpPreset(id, strength, checkKey(haveKey)))
+  handle('preset:xmpFile', (id, file, strength, haveKey) => applyXmpFile(id, String(file), strength, checkKey(haveKey)))
+  handle('preset:strength', (id, strength, haveKey) => presetStrength(id, strength, checkKey(haveKey)))
   handle('grade:batch', (sourceId, targetIds, opts, haveKey) => {
     const sid = checkId(sourceId)
     if (!Array.isArray(targetIds) || targetIds.length > 500) throw new Error('選取的素材格式不正確')

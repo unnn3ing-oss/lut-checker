@@ -52,6 +52,9 @@ contextBridge.exposeInMainWorld('cgl', {
   gradeBatch: (sourceId, targetIds, opts, haveKey) => ipcRenderer.invoke('grade:batch', sourceId, targetIds, opts, haveKey),
   lutChart: () => ipcRenderer.invoke('lut:chart'),
   lutFromChart: (id, haveKey) => ipcRenderer.invoke('lut:fromChart', id, haveKey),
+  presetXmp: (id, strength, haveKey) => ipcRenderer.invoke('preset:xmp', id, strength, haveKey),
+  presetXmpFile: (id, file, strength, haveKey) => ipcRenderer.invoke('preset:xmpFile', id, file, strength, haveKey),
+  presetStrength: (id, strength, haveKey) => ipcRenderer.invoke('preset:strength', id, strength, haveKey),
   onChange: cb => {
     const handler = (_event, item) => cb(item)
     ipcRenderer.on('engine:change', handler)
