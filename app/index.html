@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ColorGradeLab</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<svg class="sprite" width="0" height="0" aria-hidden="true">
+  <symbol id="i-import" viewBox="0 0 16 16"><path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M2.5 10.5V13.5h11V10.5"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h6.5"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></symbol>
+  <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.2v3.6M8 5v.1"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.6 14 13H2z"/><path d="M8 6.6v2.8M8 11.2v.1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 16 16"><path d="M5.5 3.5v9l7-4.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 16 16"><path d="M4 3.5v9M12 3.5 6.5 8l5.5 4.5z"/></symbol>
+  <symbol id="i-next" viewBox="0 0 16 16"><path d="M12 3.5v9M4 3.5 9.5 8 4 12.5z"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 16 16"><path d="M3.5 6.5a4.5 4.5 0 0 1 8.5-1.5M12.5 9.5a4.5 4.5 0 0 1-8.5 1.5M11.5 2.5v2.5H9M4.5 13.5v-2.5H7"/></symbol>
+</svg>
+
+<div class="app" id="app">
+  <header class="hdr" data-panel="header">
+    <div class="logo"><span class="ring" aria-hidden="true"></span><span>ColorGradeLab</span></div>
+    <span class="sep" aria-hidden="true"></span>
+    <button type="button" class="btn btn--pri" data-act="import"><svg class="ic" aria-hidden="true"><use href="#i-import"/></svg><span>匯入檔案</span></button>
+    <span class="grow"></span>
+    <button type="button" class="btn btn--out" id="qBtn" data-act="queue" aria-expanded="false" aria-controls="qPanel">
+      <svg class="ic" aria-hidden="true"><use href="#i-queue"/></svg>
+      <span>背景佇列</span>
+      <span class="qsum" id="qSum">沒有背景工作</span>
+      <span class="count" id="qCount">0</span>
+    </button>
+    <div class="popover" id="qPanel" data-panel="queue" role="region" aria-label="背景佇列" hidden>
+      <div class="pop-h">背景佇列</div>
+      <ul class="qlist" id="qList"></ul>
+    </div>
+  </header>
+
+  <div class="body">
+    <aside class="rail" aria-label="素材清單" data-panel="list">
+      <div class="rail-h"><span>素材</span><span class="muted" id="railCount">0 項</span></div>
+      <ul class="rail-list" id="list"></ul>
+      <div class="dropmini">拖放檔案到這裡新增</div>
+    </aside>
+
+    <main class="main">
+      <div class="tb">
+        <span class="tb-name" id="tbName">未選取素材</span>
+        <span class="chip" id="tbChip" hidden><i class="dot" id="tbDot"></i><span id="tbState"></span></span>
+        <span class="chip" id="tbInput" hidden><i class="dot warn" id="tbInputDot"></i><span id="tbInputText"></span></span>
+        <span class="grow"></span>
+      </div>
+      <section class="viewer" id="viewer" data-panel="viewer" aria-label="檢視區">
+        <div class="stage" id="stageWrap" hidden><canvas id="stage" aria-hidden="true"></canvas><canvas id="gpuStage" aria-hidden="true" hidden></canvas></div>
+        <div class="badge" id="badge" hidden></div>
+        <div class="rawflag" id="rawFlag" hidden>按住中：原始</div>
+        <div class="ph" id="ph" hidden>靜態畫格（非色彩基準）</div>
+        <div class="msg" id="msgCard" hidden></div>
+        <div class="empty" id="empty">
+          <div class="empty-box">
+            <h1 class="h1">匯入素材開始調色</h1>
+            <p>支援 XAVC 影片與 RAW 照片。影片會先量測解碼速度，必要時建立半解析度代理檔；原檔不會被改動。</p>
+            <div class="drop-big">
+              <svg class="ic" aria-hidden="true"><use href="#i-import"/></svg>
+              <span>把檔案拖放到這裡</span>
+              <small>或使用下方按鈕選擇檔案</small>
+            </div>
+            <div class="warnbox" id="toolWarn" role="alert" hidden><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg><span id="toolWarnText"></span></div>
+            <div class="empty-acts">
+              <button type="button" class="btn btn--pri" data-act="import">匯入檔案</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="transport" id="transport" data-panel="transport" aria-label="播放控制" hidden>
+        <button type="button" class="tbtn" id="tPlay" data-act="play" aria-label="播放" title="播放（Space）"><svg class="ic" aria-hidden="true"><use id="tPlayIc" href="#i-play"/></svg></button>
+        <button type="button" class="tbtn" id="tPrev" data-act="step-back" aria-label="上一格" title="上一格（←）"><svg class="ic" aria-hidden="true"><use href="#i-prev"/></svg></button>
+        <button type="button" class="tbtn" id="tNext" data-act="step-fwd" aria-label="下一格" title="下一格（→）"><svg class="ic" aria-hidden="true"><use href="#i-next"/></svg></button>
+        <input type="range" class="scrub" id="tScrub" data-key="scrub" min="0" max="0" step="1" value="0" aria-label="播放位置">
+        <span class="tc num" id="tTc">00:00:00:00</span>
+        <span class="tc-sep" aria-hidden="true">/</span>
+        <span class="tc num muted" id="tTotal">--:--:--:--</span>
+        <span class="tc num muted" id="tFrame">—</span>
+        <button type="button" class="tbtn" id="tLoop" data-act="loop" aria-pressed="false" aria-label="循環播放" title="循環播放（L）"><svg class="ic" aria-hidden="true"><use href="#i-loop"/></svg></button>
+        <span class="tstat" id="tStat"></span>
+      </div>
+      <div class="vnote"><svg class="ic" aria-hidden="true"><use href="#i-info"/></svg><span>匯出一律使用原檔。代理檔只用於預覽。</span></div>
+    </main>
+
+    <aside class="insp" id="insp" data-panel="insp" aria-label="檔案資訊與調色">
+      <div class="insp-tabs">
+        <div class="seg" role="group" aria-label="右側面板">
+          <button type="button" id="tabInfo" aria-pressed="false">資訊</button>
+          <button type="button" id="tabGrade" aria-pressed="true">調色</button>
+        </div>
+      </div>
+      <div class="insp-body">
+        <div id="pInfo" data-panel="info" hidden></div>
+
+        <div id="pGrade" data-panel="grade">
+          <p class="gmsg" id="gMsg" role="status"></p>
+
+          <section class="sec">
+            <h3>輸入色彩空間</h3>
+            <div class="stline"><i class="dot warn" id="inDot"></i><span id="inStatus"></span></div>
+            <p class="hint" id="inSuggest"></p>
+            <div class="radios" id="inRadios" role="radiogroup" aria-label="輸入色彩空間">
+              <label class="opt"><input type="radio" name="inSp" value="slog3-cine"><span>S-Log3/S-Gamut3.Cine<small>XAVC 素材常見設定，建議先確認</small></span></label>
+              <label class="opt"><input type="radio" name="inSp" value="slog3-s3"><span>S-Log3/S-Gamut3<small>對數曲線，S-Gamut3 色域比 S-Gamut3.Cine 寬</small></span></label>
+              <label class="opt"><input type="radio" name="inSp" value="rec709"><span>Rec.709<small>已是顯示用色彩，不做色調映射</small></span></label>
+            </div>
+            <div class="acts" id="inActs"><button type="button" class="btn btn--pri" id="btnConfirm">確認輸入色彩空間</button></div>
+          </section>
+
+          <section class="sec">
+            <h3>基本調整</h3>
+            <div class="prm">
+              <div class="prm-h"><label for="s-exp">曝光<span class="unit">stop</span></label>
+                <input type="number" class="num-in" id="n-exp" min="-5" max="5" step="0.1" aria-label="曝光數值（stop）">
+                <button type="button" class="btn btn--sm btn--out" data-greset="exp" aria-label="重設曝光">重設</button></div>
+              <input type="range" id="s-exp" min="-5" max="5" step="0.1" value="0" aria-describedby="p-exp-note">
+              <p class="prm-note" id="p-exp-note">雙擊滑桿或按「重設」回到 0。方向鍵微調，Shift 加大步距。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="n-shot">拍攝色溫<span class="unit">K</span></label>
+                <input type="number" class="num-in" id="n-shot" min="2000" max="12000" step="50" aria-label="拍攝色溫（K）"></div>
+              <p class="prm-note">相機拍攝時設定的值。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="s-k">色溫<span class="unit">K</span></label>
+                <input type="number" class="num-in" id="n-k" min="2000" max="12000" step="50" aria-label="色溫（K）">
+                <button type="button" class="btn btn--sm btn--out" data-greset="k" aria-label="重設色溫">重設</button></div>
+              <input type="range" id="s-k" min="2000" max="12000" step="50" value="5500" aria-describedby="p-k-note">
+              <p class="prm-note" id="p-k-note">等於拍攝色溫即無變化；數值越高畫面越暖。</p>
+            </div>
+            <div class="prm">
+              <div class="prm-h"><label for="s-tint">色調<span class="unit">相對值</span></label>
+                <input type="number" class="num-in" id="n-tint" min="-100" max="100" step="1" aria-label="色調數值">
+                <button type="button" class="btn btn--sm btn--out" data-greset="tint" aria-label="重設色調">重設</button></div>
+              <input type="range" id="s-tint" min="-100" max="100" step="1" value="0">
+              <p class="prm-note">正值偏洋紅，負值偏綠。</p>
+            </div>
+          </section>
+
+          <section class="sec">
+            <h3>3D LUT（.cube）</h3>
+            <div class="acts mt0">
+              <button type="button" class="btn btn--out" id="btnLoad">載入 .cube</button>
+              <button type="button" class="btn btn--out" id="btnLrLut">從 Lightroom preset 建立 LUT</button>
+            </div>
+            <div class="acts mt0">
+              <label for="xmpStrength">Lightroom preset 強度</label>
+              <input type="range" id="xmpStrength" min="0" max="100" step="1" value="100">
+              <output id="xmpStrengthV" for="xmpStrength">100</output>
+              <button type="button" class="btn btn--out" id="btnXmp">載入 Lightroom preset（.xmp）</button>
+            </div>
+            <p class="hint">也可以把 .xmp 拖到視窗上（需先選擇素材）。這是以 sRGB 顯示值近似的結果，不是 Adobe 的逐像素重現；產生的 .cube 存在 App 的資料夾，不會寫到 preset 旁邊。</p>
+            <p class="hint danger" id="xmpMsg" role="alert" hidden></p>
+            <div id="xmpReport" hidden>
+              <p class="hint">已套用（近似）：<span id="xmpApplied"></span></p>
+              <p class="hint">未支援，已略過：</p>
+              <ul class="lr-list" id="xmpIgnored"></ul>
+            </div>
+            <p class="hint danger" id="lutErr" role="alert" hidden></p>
+            <div id="lutBox" hidden>
+              <dl class="kv mt10">
+                <dt>檔名</dt><dd id="lutName"></dd>
+                <dt>尺寸</dt><dd class="num" id="lutSize"></dd>
+              </dl>
+              <p class="hint mt10">選擇類型後 LUT 才會套用：</p>
+              <div class="radios" role="radiogroup" aria-label="LUT 類型">
+                <label class="opt"><input type="radio" name="lutCls" value="scene"><span>場景型<small>場景型 LUT 是在基本調整之後套用的風格。</small></span></label>
+                <label class="opt"><input type="radio" name="lutCls" value="output"><span>輸出型<small>取代 ACES 輸出轉換，只用於 log 來源。</small></span></label>
+                <label class="opt"><input type="radio" name="lutCls" value="display"><span>顯示域<small>直接作用在 Rec.709 顯示值上，作為創意 look。</small></span></label>
+              </div>
+              <div id="lutSpaceBox" hidden>
+                <p class="hint mt10">這個 LUT 的輸入色彩空間：</p>
+                <div class="radios" role="radiogroup" aria-label="LUT 輸入色彩空間">
+                  <label class="opt"><input type="radio" name="lutSpace" value="acescct"><span>ACEScct</span></label>
+                  <label class="opt"><input type="radio" name="lutSpace" value="slog3-sgamut3cine"><span>S-Log3 S-Gamut3.Cine</span></label>
+                  <label class="opt"><input type="radio" name="lutSpace" value="slog3-sgamut3"><span>S-Log3 S-Gamut3</span></label>
+                </div>
+              </div>
+              <p class="hint" id="lutDisplayNote" hidden>顯示域 LUT 的輸入固定為顯示值，不需要選擇。</p>
+              <p class="hint" id="lutWarn"></p>
+              <div class="acts"><button type="button" class="btn btn--out btn--danger" id="btnRemoveLut">移除 LUT</button></div>
+            </div>
+          </section>
+
+          <section class="sec" id="batchSec" hidden>
+            <h3>套用到其他素材</h3>
+            <p class="hint" id="batchInfo"></p>
+            <div class="radios" role="group" aria-label="要套用的項目">
+              <label class="opt"><input type="checkbox" id="bxExp" checked><span>曝光</span></label>
+              <label class="opt"><input type="checkbox" id="bxK" checked><span>色溫與色調</span></label>
+              <label class="opt"><input type="checkbox" id="bxLut"><span>LUT<small>不相容的素材會略過 LUT，並說明原因</small></span></label>
+            </div>
+            <div class="acts"><button type="button" class="btn btn--pri" id="btnBatch">套用目前調色到選取的素材</button></div>
+            <p class="hint" id="batchMsg" role="status" hidden></p>
+          </section>
+
+          <section class="sec">
+            <h3>輸出</h3>
+            <dl class="kv"><dt>輸出轉換</dt><dd id="outVal"></dd></dl>
+            <p class="hint" id="outNote"></p>
+          </section>
+
+          <section class="sec">
+            <div class="acts mt0">
+              <button type="button" class="btn btn--out" id="btnHold" aria-pressed="false">按住看原始</button>
+              <button type="button" class="btn btn--out" id="btnUndo"><svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>復原</span></button>
+              <button type="button" class="btn btn--out" id="btnResetAll">全部重設</button>
+            </div>
+            <p class="hint">按住看原始：放開即回到調色結果，也可按住「\」鍵。全部重設只清除曝光、色溫、色調與 LUT，不改變輸入色彩空間的確認狀態。復原快捷鍵：Ctrl/⌘ + Z。</p>
+          </section>
+
+          <section class="sec" id="photoExportSec" hidden>
+            <h3>照片匯出</h3>
+            <div class="acts mt0">
+              <button type="button" class="btn btn--pri" id="btnExport">匯出照片</button>
+            </div>
+            <p class="hint" id="exportHint">輸出為 sRGB（內嵌 sRGB 描述檔），不含 EXIF 與 GPS。</p>
+          </section>
+        </div>
+      </div>
+
+      <div class="assume" aria-live="polite">
+        <p class="assume-h">目前假設</p>
+        <dl>
+          <dt>輸入</dt><dd id="aIn">—</dd>
+          <dt>拍攝色溫</dt><dd class="num" id="aShot">—</dd>
+          <dt>色溫</dt><dd class="num" id="aK">—</dd>
+          <dt>範圍</dt><dd id="aRange">—</dd>
+          <dt>輸出</dt><dd id="aOut">—</dd>
+        </dl>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="ftr"><span id="fSum"></span><span class="grow"></span><span>代理檔存於本機快取，不寫入原檔旁</span></footer>
+
+  <div class="scrim" id="lrScrim" hidden>
+    <div class="dlg dlg--wide" role="dialog" aria-modal="true" aria-labelledby="lrT" id="lrDlg">
+      <h2 class="h1" id="lrT">從 Lightroom preset 建立 LUT</h2>
+      <ol class="lr-steps">
+        <li>
+          <p><strong>1. 儲存色卡</strong>：產生 16-bit sRGB 色卡 TIFF。色卡內含 33³ 個色塊。</p>
+          <div class="acts mt0"><button type="button" class="btn btn--out" id="lrSave">儲存色卡 TIFF…</button></div>
+          <p class="hint" id="lrSaveMsg" role="status" hidden></p>
+        </li>
+        <li>
+          <p><strong>2. 在 Lightroom 套用 preset 並匯出</strong>：把 preset 套用到色卡上，然後匯出。</p>
+          <ul class="lr-list">
+            <li>格式：TIFF，16 位元／通道</li>
+            <li>色彩空間：sRGB</li>
+            <li>尺寸：原始大小（不縮放、不加邊框）</li>
+            <li>輸出銳利化：關閉</li>
+            <li>preset 中的清晰度、去朦朧、暈影、顆粒、銳利化、雜訊減少請先關閉，否則色卡會被改動</li>
+          </ul>
+        </li>
+        <li>
+          <p><strong>3. 載入匯出的 TIFF</strong>：檢查位元深度與 sRGB，轉成 .cube（顯示域），存到你選擇的位置，並套用到目前素材。</p>
+          <div class="acts mt0"><button type="button" class="btn btn--pri" id="lrLoad">載入匯出的 TIFF…</button></div>
+          <p class="hint danger" id="lrLoadMsg" role="alert" hidden></p>
+        </li>
+      </ol>
+      <p class="hint">轉換後的 LUT 會重現 preset 套用在 sRGB 影像上的效果。轉換不會覆寫任何原始檔案，也不會覆寫仍被素材使用中的 .cube。</p>
+      <div class="dlg-acts"><button type="button" class="btn btn--out" id="lrClose">關閉</button></div>
+    </div>
+  </div>
+
+  <div class="scrim" id="expScrim" hidden>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="expT" id="expDlg">
+      <h2 class="h1" id="expT">匯出照片</h2>
+      <fieldset class="exp-fs" id="expFormatBox">
+        <legend>格式</legend>
+        <div class="radios" role="radiogroup" aria-label="輸出格式">
+          <label class="opt"><input type="radio" name="expFmt" value="jpeg" checked><span>JPEG<small>8-bit，適合分享</small></span></label>
+          <label class="opt"><input type="radio" name="expFmt" value="tiff16"><span>TIFF 16-bit<small>無壓縮，保留完整色階</small></span></label>
+        </div>
+      </fieldset>
+      <div id="expQBox" class="exp-row">
+        <label for="expQ">品質 <span class="num" id="expQV">92</span></label>
+        <input type="range" id="expQ" min="60" max="100" step="1" value="92">
+      </div>
+      <fieldset class="exp-fs">
+        <legend>尺寸</legend>
+        <div class="radios" role="radiogroup" aria-label="輸出尺寸">
+          <label class="opt"><input type="radio" name="expSize" value="original" checked><span>原始解析度</span></label>
+          <label class="opt"><input type="radio" name="expSize" value="long2048"><span>長邊 2048<small>面積平均縮小</small></span></label>
+        </div>
+      </fieldset>
+      <p class="hint" id="expNote">色彩：sRGB（內嵌 sRGB 描述檔）。不含 EXIF 與 GPS。</p>
+      <div class="stline" id="expProgBox" hidden>
+        <progress id="expProg" max="100" value="0"></progress>
+        <span class="num" id="expProgText">0%</span>
+      </div>
+      <p class="hint danger" id="expErr" role="alert" hidden></p>
+      <div class="dlg-acts">
+        <button type="button" class="btn btn--out" id="expCancel">取消</button>
+        <button type="button" class="btn btn--pri" id="expGo">匯出…</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="sr-only" role="status" id="live"></div>
+
+  <div class="scrim" id="scrim" hidden>
+    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT" id="dlg" data-panel="dlg">
+      <h2 class="h1" id="dlgT">刪除代理檔？</h2>
+      <p id="dlgB"></p>
+      <div class="dlg-acts">
+        <button type="button" class="btn btn--out" data-act="dlg-cancel">取消</button>
+        <button type="button" class="btn btn--danger" data-act="dlg-confirm">刪除代理檔</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="yuv.js"></script>
+<script src="gpu.js"></script>
+<script src="renderer.js"></script>
+</body>
+</html>

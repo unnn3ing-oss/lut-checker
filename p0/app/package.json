@@ -1,0 +1,12 @@
+{
+  "name": "colorgradelab-p0",
+  "private": true,
+  "description": "ColorGradeLab P0 technical spikes (throwaway test harness, not the product)",
+  "main": "main.js",
+  "scripts": {
+    "patterns": "node patterns.js",
+    "test": "electron .",
+    "patches": "electron . --patches"
+  },
+  "devDependencies": { "electron": "45.8.2" }
+}

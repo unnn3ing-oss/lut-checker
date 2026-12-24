@@ -1,0 +1,77 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>色塊量測</title>
+<style>
+html,body{margin:0;background:#767676;font:13px system-ui,sans-serif;color:#000}
+main{display:grid;grid-template-columns:repeat(4,1fr);gap:24px;padding:24px;box-sizing:border-box}
+.patch{height:140px;display:flex;align-items:flex-end;padding:8px;box-sizing:border-box;outline:2px solid #000;outline-offset:2px}
+.gpu{grid-column:span 2;height:140px;display:block;width:100%;outline:2px solid #000;outline-offset:2px}
+section{grid-column:1/-1}
+table{border-collapse:collapse;background:#fff}
+th,td{border:1px solid #888;padding:3px 10px;text-align:left}
+p{margin:0}
+</style>
+<main>
+<div class="patch" style="background:rgb(255,0,0);color:#000">sRGB 255 0 0</div>
+<div class="patch" style="background:rgb(0,255,0);color:#000">sRGB 0 255 0</div>
+<div class="patch" style="background:rgb(0,0,255);color:#fff">sRGB 0 0 255</div>
+<div class="patch" style="background:rgb(255,255,255);color:#000">sRGB 255 255 255</div>
+<div class="patch" style="background:color(display-p3 1 0 0);color:#000">P3 1 0 0</div>
+<div class="patch" style="background:color(display-p3 0 1 0);color:#000">P3 0 1 0</div>
+<div class="patch" style="background:rgb(119,119,119);color:#000">sRGB 119 119 119</div>
+<div class="patch" style="background:rgb(0,0,0);color:#fff">sRGB 0 0 0</div>
+<canvas id="gpu-srgb" class="gpu" width="1200" height="280"></canvas>
+<canvas id="gpu-p3" class="gpu" width="1200" height="280"></canvas>
+<p id="gpu-msg" style="grid-column:1/-1">WebGPU 畫布：左為 colorSpace 'srgb'，右為 colorSpace 'display-p3'。兩個畫布的 8 塊由左到右依表格列序排列（第 1 塊為表格第 1 列）。左側 sRGB 畫布的第 5、6 塊（P3 色塊，以 sRGB 繪製）應與表格第 1、2 列（sRGB 255 0 0、sRGB 0 255 0）讀到相同數值；以「以 sRGB 顯示」模式量測時，右側 P3 畫布應與表格「以 sRGB 顯示」欄相同；以「以 Display P3 顯示」模式量測時，右側 P3 畫布應讀到表格「以 Display P3 顯示」欄的數值。</p>
+<section>
+<p>量測步驟：用「數位測色計」，依序做下面兩步，逐塊記錄 8 位元 RGB 值。量測前關閉夜覽、原彩顯示（True Tone）與自動調整亮度。按 ⌘Q 離開。</p>
+<p>1. 測色計選「以 sRGB 顯示」，讀上方 8 塊 CSS 色塊與 2 個 WebGPU 畫布的值。</p>
+<p>2. 測色計改選「以 Display P3 顯示」，再讀同樣的色塊。</p>
+<p>預期值（由 sRGB 與 Display P3 矩陣換算，已四捨五入；超出 sRGB 色域的值會被截到 0–255）：</p>
+<table>
+<tr><th>色塊</th><th>以 sRGB 顯示 應讀到</th><th>以 Display P3 顯示 應讀到</th></tr>
+<tr><td>sRGB 255 0 0</td><td>255 0 0</td><td>234 51 35</td></tr>
+<tr><td>sRGB 0 255 0</td><td>0 255 0</td><td>117 251 76</td></tr>
+<tr><td>sRGB 0 0 255</td><td>0 0 255</td><td>0 0 245</td></tr>
+<tr><td>sRGB 255 255 255</td><td>255 255 255</td><td>255 255 255</td></tr>
+<tr><td>P3 1 0 0（超出 sRGB，截斷）</td><td>255 0 0</td><td>255 0 0</td></tr>
+<tr><td>P3 0 1 0（超出 sRGB，截斷）</td><td>0 255 0</td><td>0 255 0</td></tr>
+<tr><td>sRGB 119 119 119</td><td>119 119 119</td><td>119 119 119</td></tr>
+<tr><td>sRGB 0 0 0</td><td>0 0 0</td><td>0 0 0</td></tr>
+</table>
+</section>
+<script>
+'use strict'
+// Same 8 patches in each WebGPU canvas, in that canvas's colour space. The sRGB canvas gets the
+// sRGB values (P3 patches clipped to the sRGB gamut); the display-p3 canvas gets Display P3 values.
+const SRGB_CANVAS = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [255, 0, 0], [0, 255, 0], [119, 119, 119], [0, 0, 0]]
+const P3_CANVAS = [[234, 51, 35], [117, 251, 76], [0, 0, 245], [255, 255, 255], [255, 0, 0], [0, 255, 0], [119, 119, 119], [0, 0, 0]]
+// One instance per patch; each draws a stripe with its own colour, no buffers needed.
+const shader = colors => `
+struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec3f }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
+  var c = array<vec3f, ${colors.length}>(${colors.map(k => `vec3f(${k.map(x => (x / 255).toFixed(6)).join(', ')})`).join(', ')});
+  let x0 = f32(i) / ${colors.length}.0 * 2.0 - 1.0 + 0.03;
+  let x1 = f32(i + 1u) / ${colors.length}.0 * 2.0 - 1.0 - 0.03;
+  var p = array<vec2f, 6>(vec2f(x0, -1.0), vec2f(x1, -1.0), vec2f(x0, 1.0), vec2f(x0, 1.0), vec2f(x1, -1.0), vec2f(x1, 1.0));
+  var o: Out; o.pos = vec4f(p[v], 0.0, 1.0); o.color = c[i]; return o;
+}
+@fragment fn fs(o: Out) -> @location(0) vec4f { return vec4f(o.color, 1.0); }`
+async function drawWebGpu() {
+  const msg = document.getElementById('gpu-msg')
+  const adapter = await navigator.gpu?.requestAdapter()
+  if (!adapter) { msg.textContent += '（此環境沒有 WebGPU）'; return }
+  const device = await adapter.requestDevice()
+  const format = navigator.gpu.getPreferredCanvasFormat()
+  for (const [id, space, colors] of [['gpu-srgb', 'srgb', SRGB_CANVAS], ['gpu-p3', 'display-p3', P3_CANVAS]]) {
+    const module = device.createShaderModule({ code: shader(colors) })
+    const pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] } })
+    const ctx = document.getElementById(id).getContext('webgpu')
+    ctx.configure({ device, format, colorSpace: space, alphaMode: 'opaque' })
+    const enc = device.createCommandEncoder()
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
+    pass.setPipeline(pipeline); pass.draw(6, colors.length); pass.end()
+    device.queue.submit([enc.finish()])
+  }
+}
+drawWebGpu().catch(e => { document.getElementById('gpu-msg').textContent += ' 錯誤：' + e.message })
+</script></html>
